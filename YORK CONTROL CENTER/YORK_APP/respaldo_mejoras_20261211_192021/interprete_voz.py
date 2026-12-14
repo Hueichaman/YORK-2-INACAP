@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+
+import re
+
+from usuarios_york import normalizar, resolver_nombre_hablado
+
+
+def interpretar(texto):
+
+    # =====================================
+    # NORMALIZAR TEXTO
+    # =====================================
+
+    texto = normalizar(texto)
+
+    palabras = texto.split()
+
+    # =====================================
+    # PARADA PRIORITARIA
+    # =====================================
+
+    if any(p in palabras for p in (
+        "quieto", "detente"
+    )):
+        return "DETENER", None
+
+    if re.search(r"\byork\s+(para|alto|detener)\b", texto):
+        return "DETENER", None
+
+    # =====================================
+    # BUSCAR EL NOMBRE YORK
+    # =====================================
+
+    if "york" not in palabras:
+        return None, None
+
+    # =====================================
+    # VOCABULARIO AUTORIZADO
+    # =====================================
+
+    comandos = {
+
+        "rapido": ("AUMENTAR_VELOCIDAD", None),
+        "lento": ("DISMINUIR_VELOCIDAD", None),
+        "normal": ("VELOCIDAD_NORMAL", None),
+        "velocidad": ("CONSULTAR_VELOCIDAD", None),
+
+
+        "circulo": ("GIRAR", 360),
+        "mapa": ("MAPEAR", None),
+        "busca": ("SEGUIR_USUARIO", None),
+
+
+        # Saludos
+        "hola": ("SALUDAR", None),
+        "saluda": ("SALUDAR", None),
+
+        # Seguimiento
+        "ven": ("VENIR", None),
+        "sigueme": ("SEGUIR_USUARIO", None),
+
+        # Movimientos
+        "avanza": ("AVANZAR", None),
+        "retrocede": ("RETROCEDER", None),
+
+        # Giros
+        "derecha": ("GIRAR", -90),
+        "gira a la derecha": ("GIRAR", -90),
+
+        "izquierda": ("GIRAR", 90),
+        "gira a la izquierda": ("GIRAR", 90),
+
+        "gira": ("GIRAR", 180),
+        "vuelta": ("GIRAR", 180),
+        "media vuelta": ("GIRAR", 180),
+        "media vuelta izquierda": ("GIRAR", 45),
+        "media vuelta derecha": ("GIRAR", -45),
+        "media derecha": ("GIRAR", -45),
+        "media izquierda": ("GIRAR", 45),
+        "date la vuelta": ("GIRAR", 180),
+
+        "vuelta completa": ("GIRAR", 360),
+
+        # Descanso
+        "descansa": ("DESCANSAR", None),
+        "despierta": ("DESPERTAR", None),
+
+        # Mapeo
+        "mapea": ("MAPEAR", None),
+        "mapear": ("MAPEAR", None),
+        "crea un mapa": ("MAPEAR", None),
+        "creo mapa": ("MAPEAR", None),
+        "inicia el mapa": ("MAPEAR", None),
+        "hacer un mapa": ("MAPEAR", None),
+
+        "guarda el mapa": ("GUARDAR_MAPA", None),
+
+        # Navegacion
+        "explora": ("EXPLORAR", None),
+        "continua": ("CONTINUAR", None),
+
+        # Personalidad
+        "ladra": ("LADRAR", None),
+        "la dra": ("LADRAR", None),
+        "ladre": ("LADRAR", None)
+
+    }
+
+    # =====================================
+    # PRIORIZAR INSTRUCCIONES LARGAS
+    # =====================================
+
+    ordenadas = sorted(
+        comandos,
+        key=lambda orden: len(orden.split()),
+        reverse=True
+    )
+
+    # =====================================
+    # EXTRAER INSTRUCCION
+    # =====================================
+
+    encontradas = []
+
+    for i, palabra in enumerate(palabras):
+
+        if palabra != "york":
+            continue
+
+        siguientes = palabras[i + 1:]
+
+        if not siguientes:
+            continue
+
+        # Rechazar instrucciones negativas
+
+        if any(p in siguientes for p in (
+            "no", "nunca", "tampoco"
+        )):
+            continue
+
+        if siguientes[0] in ("sigue", "siga"):
+            if palabras.count("york") != 1:
+                return None, None
+            nombre = siguientes[1:]
+            if nombre and nombre[0] == "a":
+                nombre = nombre[1:]
+            usuario = resolver_nombre_hablado(" ".join(nombre))
+            encontradas.append(("SEGUIR", usuario) if usuario else (None, None))
+            continue
+
+        for orden in ordenadas:
+
+            partes = orden.split()
+            cantidad = len(partes)
+
+            if siguientes[:cantidad] == partes:
+
+                resto = siguientes[cantidad:]
+
+                # Rechazar instrucciones ambiguas
+                if any(p in resto for p in (
+                    "derecha", "izquierda", "avanza",
+                    "retrocede", "gira", "vuelta",
+                    "sigue", "sigueme"
+                )):
+                    break
+
+                encontradas.append(comandos[orden])
+                break
+
+    # Ejecutar solamente una orden clara
+
+    if len(encontradas) == 1:
+        return encontradas[0]
+
+    return None, None
+
+
+_interpretar_canto_original = interpretar
+
+def interpretar(texto):
+
+    orden = " ".join(texto.lower().split())
+
+    if orden in (
+        "york canta",
+        "york cantar",
+        "york canta una cancion",
+        "york canta una canción"
+    ):
+        return "CANTAR", None
+
+    return _interpretar_canto_original(texto)

@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+
+import time
+import math
+import threading
+
+
+class MovimientoContinuo:
+
+    def __init__(self, esp32, lidar):
+
+        self.esp32 = esp32
+        self.lidar = lidar
+
+        self.pwm = 20
+        self.radio = 0.39
+
+        self.intervalo = 0.025
+        self.renovacion = 0.10
+
+        self.cancelar = threading.Event()
+        self.bloqueo_usb = threading.RLock()
+
+        self.hilo = None
+        self.moviendo = False
+        self.fallo = False
+
+    def seguridad(self):
+
+        estado, distancia = self.lidar.consultar()
+
+        return (
+            estado == "DESPEJADO"
+            and distancia is not None
+            and math.isfinite(distancia)
+            and distancia > self.radio
+        )
+
+    def enviar(self, comando):
+
+        with self.bloqueo_usb:
+            return self.esp32.enviar(comando)
+
+    def detener(self):
+
+        self.cancelar.set()
+
+        try:
+
+            respuesta = self.enviar("STOP")
+
+            print("[MOTOR] STOP:", respuesta, flush=True)
+
+            if respuesta != "OK STOP":
+                self.fallo = True
+
+        except Exception as error:
+
+            self.fallo = True
+            print("[MOTOR] ERROR:", error, flush=True)
+
+    def iniciar(self, accion):
+
+        if self.fallo:
+            return "FALLO: REINICIO NECESARIO"
+
+        if self.hilo is not None and self.hilo.is_alive():
+            return "DETEN PRIMERO EL MOVIMIENTO"
+
+        if not self.seguridad():
+            self.detener()
+            return "BLOQUEADO POR LIDAR"
+
+        v = self.pwm
+
+        movimientos = {
+
+            "AVANZAR": (v, v, v, v),
+
+            "RETROCEDER": (-v, -v, -v, -v),
+
+            "DERECHA": (v, -v, -v, v),
+
+            "IZQUIERDA": (-v, v, v, -v)
+
+        }
+
+        motores = movimientos.get(accion)
+
+        if motores is None:
+            return "ORDEN INVALIDA"
+
+        self.cancelar.clear()
+
+        self.hilo = threading.Thread(
+            target=self.ejecutar,
+            args=(motores,),
+            daemon=True
+        )
+
+        self.hilo.start()
+
+        return "MOVIMIENTO SOLICITADO: " + accion
+
+    def ejecutar(self, motores):
+
+        comando = "M,{},{},{},{}".format(*motores)
+
+        self.moviendo = True
+
+        try:
+
+            with self.bloqueo_usb:
+
+                if self.cancelar.is_set():
+                    return
+
+                if self.enviar("STOP") != "OK STOP":
+                    raise RuntimeError("ERROR STOP")
+
+                if not self.seguridad():
+                    return
+
+                if self.enviar("ARM") != "OK ARM":
+                    raise RuntimeError("ERROR ARM")
+
+            siguiente = 0
+            inicio = time.monotonic()
+
+            while not self.cancelar.is_set():
+
+                if time.monotonic() - inicio >= 3.0:
+
+                    print("[MOTOR] LIMITE DE PRUEBA", flush=True)
+                    break
+
+                if not self.seguridad():
+
+                    print(
+                        "[MOTOR] OBSTACULO O FALLO LIDAR",
+                        flush=True
+                    )
+
+                    break
+
+                ahora = time.monotonic()
+
+                if ahora >= siguiente:
+
+                    with self.bloqueo_usb:
+
+                        if self.cancelar.is_set():
+                            break
+
+                        if not self.seguridad():
+                            break
+
+                        respuesta = self.enviar(comando)
+
+                        if respuesta != "OK USB":
+                            raise RuntimeError(
+                                "ERROR COMUNICACION ESP32"
+                            )
+
+                    siguiente = ahora + self.renovacion
+
+                self.cancelar.wait(self.intervalo)
+
+        except Exception as error:
+
+            self.fallo = True
+
+            print("[MOTOR] ERROR:", error, flush=True)
+
+        finally:
+
+            self.detener()
+            self.moviendo = False
+
+            print("[MOTOR] DETENIDO", flush=True)
+
+    def cerrar(self):
+
+        self.detener()
+
+        if self.hilo is not None:
+
+            self.hilo.join(timeout=1)
+
+            if self.hilo.is_alive():
+                self.fallo = True
+                raise RuntimeError("CONTROLADOR NO FINALIZADO")

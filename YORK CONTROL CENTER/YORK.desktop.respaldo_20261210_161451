@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YORK Control Center
+Comment=Sistema de control del robot YORK
+Exec=/usr/bin/python3 "/home/robot-york/Desktop/YORK CONTROL CENTER/YORK_APP/york_app.py"
+Icon=applications-engineering
+Terminal=false
+Categories=Utility;

@@ -1,0 +1,854 @@
+
+# -*- coding: utf-8 -*-
+
+import os
+import cv2
+import math
+import time
+import fcntl
+import socket
+import tempfile
+import threading
+import subprocess
+import tkinter as tk
+
+from urllib.parse import urlparse
+from PIL import Image, ImageTk
+
+from controlador_esp32 import ControladorESP32
+from controlador_lidar import ControladorLidar
+from controlador_angular import ControladorAngular
+
+
+PWM = 15
+
+MOVIMIENTOS = {
+    "AVANZAR":    (1,1,1,1),
+    "RETROCEDER": (-1,-1,-1,-1),
+    "DERECHA":    (1,-1,-1,1),
+    "IZQUIERDA":  (-1,1,1,-1)
+}
+
+TECLAS = {
+    "w":"AVANZAR",
+    "up":"AVANZAR",
+    "s":"RETROCEDER",
+    "down":"RETROCEDER",
+    "a":"IZQUIERDA",
+    "left":"IZQUIERDA",
+    "d":"DERECHA",
+    "right":"DERECHA"
+}
+
+
+def abrir_control_manual(padre):
+
+    ventana = tk.Toplevel(padre)
+    ventana.title("YORK - Control manual")
+    ventana.geometry("1100x720")
+    ventana.minsize(850,600)
+    ventana.configure(bg="#111827")
+
+    padre.withdraw()
+
+    esp32 = ControladorESP32()
+    lidar = ControladorLidar()
+    angular = ControladorAngular()
+
+    salir = threading.Event()
+    terminado = threading.Event()
+    solicitar_mapa = threading.Event()
+    bloqueo = threading.RLock()
+
+    carpeta = tempfile.TemporaryDirectory(
+        prefix="york_manual_"
+    )
+
+    estado = {
+        "listo":False,
+        "habilitado":False,
+        "orden":None,
+        "vence":0.0,
+        "inicio_pulso":0.0,
+        "ultima_tecla":0.0,
+        "inhibido":False,
+        "imagen":None,
+        "mostrada":0.0,
+        "mensaje":"Inicializando componentes...",
+        "mapa":False,
+        "error_mapa":None
+    }
+
+    visor = [None]
+
+    def cambiar(**datos):
+        with bloqueo:
+            estado.update(datos)
+
+    def desactivar():
+        cambiar(
+            habilitado=False,
+            orden=None,
+            vence=0.0
+        )
+
+    def detener():
+        cambiar(orden=None,vence=0.0)
+
+    # ==================================
+    # CAMARA SIN RECONOCIMIENTO FACIAL
+    # ==================================
+
+    def leer_camara():
+
+        camara = None
+
+        try:
+
+            camara = cv2.VideoCapture(0)
+
+            camara.set(3,640)
+            camara.set(4,480)
+            camara.set(5,30)
+
+            if not camara.isOpened():
+                raise RuntimeError("CAMARA NO DISPONIBLE")
+
+            while not salir.is_set():
+
+                t = time.monotonic()
+                correcto,frame = camara.read()
+
+                if not correcto:
+                    raise RuntimeError(
+                        "CAMARA DESCONECTADA"
+                    )
+
+                rgb = cv2.cvtColor(
+                    frame,cv2.COLOR_BGR2RGB
+                )
+
+                cambiar(imagen=(t,rgb))
+
+                salir.wait(0.05)
+
+        except Exception:
+
+            desactivar()
+            cambiar(imagen=None,mostrada=0.0)
+
+        finally:
+
+            if camara is not None:
+                camara.release()
+
+
+    # ==================================
+    # VALIDAR PERMISO DE MOVIMIENTO
+    # ==================================
+
+    def permiso():
+
+        with bloqueo:
+
+            ahora = time.monotonic()
+
+            if salir.is_set():
+                return None,"CERRANDO"
+
+            if not estado["habilitado"]:
+                return None,"MOTORES DESACTIVADOS"
+
+            if estado["imagen"] is None or not (
+                0 <= ahora-estado["mostrada"] <= 0.5
+            ):
+                desactivar()
+                return None,"CAMARA NO DISPONIBLE"
+
+            orden = estado["orden"]
+
+            if orden is None or ahora>estado["vence"]:
+                return None,"DETENIDO"
+
+            if estado["inhibido"]:
+                return None,"SUELTA LA TECLA"
+
+        zona,distancia = lidar.consultar()
+
+        seguro = (
+            zona=="DESPEJADO"
+            and distancia is not None
+            and math.isfinite(distancia)
+            and distancia>0.39
+        )
+
+        if not seguro:
+
+            cambiar(
+                orden=None,
+                vence=0.0,
+                inhibido=True
+            )
+
+            return None,"STOP - PROTECCION LIDAR"
+
+        return orden,orden
+
+
+    # ==================================
+    # CONTROLADOR FISICO INDEPENDIENTE
+    # ==================================
+
+    def ejecutar():
+
+        descriptor = None
+        hilo_camara = None
+        armado = False
+        anterior = None
+        conectado = False
+        lidar_iniciado = False
+        angular_iniciado = False
+
+        def enviar(comando,esperado):
+
+            respuesta = esp32.enviar(comando)
+
+            if respuesta != esperado:
+
+                raise RuntimeError(
+                    "{}: {}".format(
+                        comando,respuesta
+                    )
+                )
+
+        try:
+
+            # Impedir dos controladores simultaneos.
+
+            ruta_lock = "/tmp/york-control-{}.lock".format(
+                os.getuid()
+            )
+
+            descriptor = os.open(
+                ruta_lock,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600
+            )
+
+            fcntl.flock(
+                descriptor,
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+
+            servicio = subprocess.run(
+                ["systemctl","is-active","--quiet","york.service"],
+                timeout=3
+            )
+
+            if servicio.returncode not in (3,4):
+                raise RuntimeError(
+                    "COMPRUEBA QUE NO EXISTA OTRA SESION YORK"
+                )
+
+            master = urlparse(
+                os.environ.get(
+                    "ROS_MASTER_URI",
+                    "http://localhost:11311"
+                )
+            )
+
+            try:
+
+                conexion = socket.create_connection(
+                    (master.hostname,master.port or 11311),
+                    timeout=0.5
+                )
+
+            except OSError:
+                pass
+
+            else:
+
+                conexion.close()
+
+                raise RuntimeError(
+                    "YA EXISTE UNA SESION ROS"
+                )
+
+            if salir.is_set():
+                return
+
+            hilo_camara = threading.Thread(
+                target=leer_camara,
+                daemon=True
+            )
+
+            hilo_camara.start()
+
+            cambiar(mensaje="Conectando placa...")
+
+            if not esp32.conectar():
+
+                raise RuntimeError(
+                    "PLACA NO DISPONIBLE"
+                )
+
+            conectado = True
+
+            esp32.conexion.timeout = 0.1
+            esp32.conexion.write_timeout = 0.1
+
+            enviar("STOP","OK STOP")
+
+            if salir.is_set():
+                return
+
+            cambiar(mensaje="Iniciando LiDAR...")
+
+            lidar_iniciado = True
+
+            if not lidar.iniciar(con_hector=False):
+                raise RuntimeError("ERROR LIDAR")
+
+            cambiar(listo=True)
+
+            renovacion = 0.0
+
+            while not salir.wait(0.025):
+
+                # El mapa se inicia solamente bajo solicitud.
+
+                if solicitar_mapa.is_set():
+
+                    solicitar_mapa.clear()
+                    desactivar()
+
+                    enviar("STOP","OK STOP")
+
+                    armado = False
+                    anterior = None
+
+                    try:
+
+                        angular_iniciado = True
+                        angular.iniciar(con_hector=True)
+
+                        cambiar(
+                            mapa=True,
+                            error_mapa=None
+                        )
+
+                    except Exception as error:
+
+                        cambiar(
+                            mapa=False,
+                            error_mapa=str(error)
+                        )
+
+                orden,motivo = permiso()
+
+                cambiar(mensaje=motivo)
+
+                if armado and orden!=anterior:
+
+                    enviar("STOP","OK STOP")
+                    armado = False
+                    anterior = None
+
+                if orden is None:
+                    continue
+
+                # Revalidar antes de habilitar motores.
+
+                if permiso()[0]!=orden:
+                    continue
+
+                if not armado:
+
+                    enviar("ARM","OK ARM")
+
+                    armado = True
+                    anterior = orden
+                    renovacion = 0.0
+
+                # Revalidar inmediatamente antes del envio.
+
+                if permiso()[0]!=orden:
+
+                    enviar("STOP","OK STOP")
+
+                    armado = False
+                    anterior = None
+
+                    continue
+
+                ahora = time.monotonic()
+
+                if ahora>=renovacion:
+
+                    valores = tuple(
+                        PWM*v for v in MOVIMIENTOS[orden]
+                    )
+
+                    comando = "M,{},{},{},{}".format(
+                        *valores
+                    )
+
+                    enviar(comando,"OK USB")
+
+                    renovacion = ahora+0.10
+
+        except Exception as error:
+
+            cambiar(
+                mensaje="ERROR: "+str(error),
+                listo=False
+            )
+
+        finally:
+
+            desactivar()
+            salir.set()
+
+            if conectado or esp32.conexion is not None:
+
+                try:
+                    esp32.cerrar()
+                except Exception:
+                    pass
+
+            if angular_iniciado:
+                try:
+                    angular.detener()
+                except Exception:
+                    pass
+
+            if lidar_iniciado:
+                try:
+                    lidar.detener()
+                except Exception:
+                    pass
+
+            if hilo_camara is not None:
+                hilo_camara.join()
+
+            if descriptor is not None:
+                os.close(descriptor)
+
+            cambiar(listo=False)
+            terminado.set()
+
+
+    # ==================================
+    # TECLADO Y PARADA
+    # ==================================
+
+    def pulsar(evento):
+
+        tecla = evento.keysym.lower()
+
+        if tecla=="space":
+            desactivar()
+            return "break"
+
+        if tecla=="escape":
+            desactivar()
+            return "break"
+
+        if tecla not in TECLAS:
+            return
+
+        with bloqueo:
+
+            if not estado["habilitado"]:
+                return "break"
+
+            ahora = time.monotonic()
+
+            if ahora-estado["ultima_tecla"]>0.45:
+
+                estado["inicio_pulso"] = ahora
+                estado["inhibido"] = False
+
+            estado["ultima_tecla"] = ahora
+
+            # Limitar la duracion de una pulsacion
+            # continua, incluso con repeticion del teclado.
+
+            if (
+                estado["inhibido"]
+                or ahora-estado["inicio_pulso"]>=1.5
+            ):
+
+                estado["orden"] = None
+                estado["vence"] = 0.0
+
+                return "break"
+
+            estado["orden"] = TECLAS[tecla]
+
+            estado["vence"] = min(
+                ahora+0.30,
+                estado["inicio_pulso"]+1.5
+            )
+
+        return "break"
+
+    def soltar(evento):
+
+        if evento.keysym.lower() in TECLAS:
+            detener()
+            return "break"
+
+    def comprobar_foco():
+
+        foco = ventana.focus_get()
+
+        if foco is None or foco.winfo_toplevel()!=ventana:
+            desactivar()
+
+    ventana.bind("<KeyPress>",pulsar)
+    ventana.bind("<KeyRelease>",soltar)
+
+    ventana.bind(
+        "<FocusOut>",
+        lambda e:ventana.after_idle(comprobar_foco)
+    )
+
+    # ==================================
+    # INTERFAZ GRAFICA
+    # ==================================
+
+    tk.Label(
+        ventana,
+        text="CONTROL MANUAL DE YORK",
+        bg="#111827",
+        fg="white",
+        font=("Arial",22,"bold")
+    ).pack(pady=10)
+
+    informacion = tk.Label(
+        ventana,
+        text="Inicializando...",
+        bg="#111827",
+        fg="#eab308",
+        font=("Arial",12,"bold")
+    )
+
+    informacion.pack(fill="x",pady=5)
+
+    cuerpo = tk.Frame(
+        ventana,bg="#111827"
+    )
+
+    cuerpo.pack(
+        fill="both",expand=True,padx=12,pady=8
+    )
+
+    camara_panel = tk.Label(
+        cuerpo,
+        text="CAMARA EN ESPERA",
+        bg="#030712",
+        fg="white"
+    )
+
+    camara_panel.pack(
+        side="left",fill="both",expand=True
+    )
+
+    lateral = tk.Frame(
+        cuerpo,bg="#1e293b",width=300
+    )
+
+    lateral.pack(
+        side="right",fill="y",padx=(10,0)
+    )
+
+    tk.Label(
+        lateral,
+        text="CONTROLES WASD / FLECHAS",
+        bg="#1e293b",
+        fg="#38bdf8",
+        font=("Arial",12,"bold")
+    ).pack(padx=12,pady=12)
+
+    teclado = tk.Frame(
+        lateral,bg="#1e293b"
+    )
+
+    teclado.pack(pady=10)
+
+    for texto,fila,columna in (
+        ("W / ARRIBA",0,1),
+        ("A / IZQ.",1,0),
+        ("S / ATRAS",1,1),
+        ("D / DER.",1,2)
+    ):
+
+        tk.Label(
+            teclado,
+            text=texto,
+            bg="#334155",
+            fg="white",
+            padx=8,
+            pady=12
+        ).grid(
+            row=fila,column=columna,
+            padx=3,pady=3
+        )
+
+    tk.Label(
+        lateral,
+        text=(
+            "ESPACIO / ESC: PARAR Y DESACTIVAR\n"
+            "Suelta la tecla para detenerte.\n"
+            "PWM: 15\n"
+            "Proteccion LiDAR: 39 cm"
+        ),
+        justify="center",
+        bg="#1e293b",
+        fg="white"
+    ).pack(pady=15)
+
+    def abrir_mapa():
+
+        desactivar()
+
+        if estado["mapa"]:
+
+            mostrar_mapa()
+
+        elif estado["listo"]:
+
+            solicitar_mapa.set()
+
+    boton_mapa = tk.Button(
+        lateral,
+        text="ABRIR MAPA",
+        command=abrir_mapa,
+        bg="#334155",
+        fg="white"
+    )
+
+    boton_mapa.pack(
+        fill="x",padx=10,pady=10
+    )
+
+    def mostrar_mapa():
+
+        try:
+
+            if visor[0] is None:
+
+                from mapa_ventana_york import VentanaMapaYork
+
+                visor[0] = VentanaMapaYork(
+                    ventana,
+                    lateral,
+                    lambda:None if salir.is_set() else lidar.ros,
+                    carpeta.name
+                )
+
+                # Conservar solamente el boton original.
+                visor[0].boton.pack_forget()
+
+            visor[0].abrir()
+
+        except Exception as error:
+
+            cambiar(error_mapa=str(error))
+
+    motor_estado = tk.Label(
+        lateral,
+        text="MOTORES DESACTIVADOS",
+        bg="#1e293b",
+        fg="#eab308"
+    )
+
+    motor_estado.pack(pady=10)
+
+    def habilitar():
+
+        with bloqueo:
+
+            if not estado["listo"]:
+                return
+
+            if estado["imagen"] is None:
+                return
+
+            if not 0 <= (
+                time.monotonic()-estado["mostrada"]
+            ) <= 0.5:
+                return
+
+            estado["habilitado"] = True
+            estado["orden"] = None
+            estado["vence"] = 0.0
+
+        ventana.focus_set()
+
+    boton_activar = tk.Button(
+        lateral,
+        text="ACTIVAR MOTORES",
+        command=habilitar,
+        bg="#166534",
+        fg="white",
+        state="disabled"
+    )
+
+    boton_activar.pack(
+        fill="x",padx=10,pady=5
+    )
+
+    tk.Button(
+        lateral,
+        text="DESACTIVAR MOTORES",
+        command=desactivar,
+        bg="#991b1b",
+        fg="white"
+    ).pack(
+        fill="x",padx=10,pady=5
+    )
+
+    cerrando = [False]
+    mapa_abierto = [False]
+    ultima_imagen = [None]
+
+    def cerrar():
+
+        if cerrando[0]:
+            return
+
+        cerrando[0] = True
+        desactivar()
+        salir.set()
+
+        if visor[0] is not None:
+            visor[0].cerrar()
+
+        informacion.config(
+            text="Deteniendo sistema..."
+        )
+
+    tk.Button(
+        lateral,
+        text="VOLVER AL MENU",
+        command=cerrar,
+        bg="#334155",
+        fg="white"
+    ).pack(
+        fill="x",padx=10,pady=15
+    )
+
+    ventana.protocol(
+        "WM_DELETE_WINDOW",cerrar
+    )
+
+    def actualizar():
+
+        if cerrando[0] and terminado.is_set():
+
+            ventana.destroy()
+            carpeta.cleanup()
+            padre.deiconify()
+
+            return
+
+        with bloqueo:
+            datos = dict(estado)
+
+        informacion.config(
+            text=datos["mensaje"]
+        )
+
+        activo = datos["habilitado"]
+
+        motor_estado.config(
+            text=(
+                "MOTORES HABILITADOS"
+                if activo else
+                "MOTORES DESACTIVADOS"
+            ),
+            fg="#22c55e" if activo else "#eab308"
+        )
+
+        foto = datos["imagen"]
+
+        imagen_vigente = (
+            foto is not None
+            and 0 <= time.monotonic()-foto[0] <= 0.5
+        )
+
+        boton_activar.config(
+            state=(
+                "normal"
+                if datos["listo"]
+                and imagen_vigente
+                and not activo
+                and not cerrando[0]
+                else "disabled"
+            )
+        )
+
+        if imagen_vigente:
+
+            t,rgb = foto
+
+            if t!=ultima_imagen[0]:
+
+                imagen = Image.fromarray(rgb)
+
+                imagen.thumbnail((760,540))
+
+                ph = ImageTk.PhotoImage(
+                    imagen,
+                    master=ventana
+                )
+
+                camara_panel.config(
+                    image=ph,text=""
+                )
+
+                camara_panel.image = ph
+
+                ultima_imagen[0] = t
+
+                cambiar(mostrada=t)
+
+        else:
+
+            cambiar(mostrada=0.0)
+            desactivar()
+
+            camara_panel.config(
+                image="",
+                text="CAMARA SIN IMAGEN VALIDA"
+            )
+
+            camara_panel.image = None
+
+        if (
+            datos["mapa"]
+            and not mapa_abierto[0]
+            and not cerrando[0]
+        ):
+
+            mapa_abierto[0] = True
+            mostrar_mapa()
+
+        if datos["error_mapa"]:
+
+            boton_mapa.config(
+                text="MAPA NO DISPONIBLE"
+            )
+
+        ventana.after(80,actualizar)
+
+    threading.Thread(
+        target=ejecutar,
+        daemon=False
+    ).start()
+
+    ventana.focus_set()
+    actualizar()

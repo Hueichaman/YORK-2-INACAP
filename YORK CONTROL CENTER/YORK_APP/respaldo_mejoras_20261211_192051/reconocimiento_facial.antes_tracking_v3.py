@@ -1,0 +1,1160 @@
+# -*- coding: utf-8 -*-
+
+import tkinter as tk
+from tkinter import messagebox
+from PIL import Image, ImageTk
+from detector_facial import DetectorFacial
+from usuarios_york import archivos_foto
+
+import cv2
+cv2.setNumThreads(1)
+import numpy as np
+import os
+import json
+import sys
+import queue
+import threading
+import time
+import jetson_inference
+import jetson_utils
+
+
+def publicar_ultimo(buzon, elemento):
+    """Un productor y un consumidor, con espacio para una sola imagen."""
+    try:
+        buzon.get_nowait()
+    except queue.Empty:
+        pass
+    buzon.put_nowait(elemento)
+
+
+def seleccionar_rostros(rostros, maximo=20):
+    if len(rostros) <= maximo:
+        return rostros
+    indices = np.linspace(0, len(rostros) - 1, maximo, dtype=int)
+    return [rostros[i] for i in indices]
+
+
+def abrir_reconocimiento(ventana_principal=None,
+                          sin_pantalla=False):
+
+    class EtiquetaVirtual:
+
+        def config(self, **datos):
+            pass
+
+    ruta_monitor = os.environ.get("YORK_MONITOR") if sin_pantalla else None
+    imagenes_monitor = queue.Queue(maxsize=1)
+    cerrar_monitor = threading.Event()
+    resumen_vision = []
+    ultima_publicacion = None
+    ultimo_monitor = 0.0
+    ultimo_motivo = None
+
+    def publicar_monitor():
+        try:
+            # nice afecta a este hilo en Linux, sin alterar inferencia ni voz.
+            os.nice(5)
+        except OSError:
+            pass
+        inicio_resumen = time.monotonic()
+        tiempos = []
+        while not cerrar_monitor.is_set():
+            try:
+                frame = imagenes_monitor.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            inicio_jpeg = time.monotonic()
+            try:
+                alto, ancho = frame.shape[:2]
+                escala = min(320.0 / ancho, 240.0 / alto, 1.0)
+                tamano = max(1, int(ancho * escala)), max(1, int(alto * escala))
+                vista = cv2.resize(frame, tamano) if tamano != (ancho, alto) else frame
+                correcto, jpg = cv2.imencode(
+                    ".jpg", vista, [int(cv2.IMWRITE_JPEG_QUALITY), 60]
+                )
+                if correcto:
+                    with open(ruta_monitor + ".tmp", "wb") as archivo:
+                        archivo.write(jpg.tobytes())
+                    os.replace(ruta_monitor + ".tmp", ruta_monitor)
+            except OSError:
+                pass
+            ahora = time.monotonic()
+            tiempos.append((ahora - inicio_jpeg) * 1000)
+            if ahora - inicio_resumen >= 2:
+                print("[VISION] JPEG ms media/max={:.1f}/{:.1f}".format(
+                    sum(tiempos) / len(tiempos), max(tiempos)
+                ), flush=True)
+                tiempos.clear()
+                inicio_resumen = ahora
+
+    # =====================================
+    # CONFIGURACION
+    # =====================================
+
+    UMBRAL = 75
+    CONFIRMACIONES = 3
+    MEMORIA_IDENTIDAD = 2.0
+    ultima_confirmacion_facial = None
+
+    identidad_solicitada = None
+    identidad_fijada = None
+    sesion_vision = None
+    identidad = None
+    objetivo = None
+    candidato = None
+    contador = 0
+    ultima_imagen = None
+
+    ruta = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "personas"
+    )
+
+    # Comprobar registros
+    if not os.path.isdir(ruta):
+
+        if sin_pantalla:
+            raise RuntimeError("No hay personas registradas")
+
+        messagebox.showwarning(
+            "Aviso",
+            "No hay personas registradas"
+        )
+        return
+
+    # =====================================
+    # CARGAR DETECTOR NEURONAL
+    # =====================================
+
+    print("Cargando FaceDetect...")
+
+    detector = DetectorFacial()
+
+    print("Cargando SSD-MobileNet V2...")
+
+    red = jetson_inference.detectNet(
+        "ssd-mobilenet-v2",
+        threshold=0.35
+    )
+
+    # Crear modelo LBPH compatible con OpenCV 3.2
+
+    if hasattr(cv2.face, "LBPHFaceRecognizer_create"):
+
+        modelo = cv2.face.LBPHFaceRecognizer_create()
+
+    elif hasattr(cv2.face, "createLBPHFaceRecognizer"):
+
+        modelo = cv2.face.createLBPHFaceRecognizer()
+
+    else:
+
+        if sin_pantalla:
+            raise RuntimeError("LBPH no disponible")
+
+        messagebox.showerror(
+            "Error",
+            "LBPH no disponible"
+        )
+        return
+
+    rostros = []
+    etiquetas = []
+    nombres = {}
+
+    # =====================================
+    # PREPARAR ROSTRO
+    # =====================================
+
+    def preparar(imagen):
+
+        imagen = cv2.resize(imagen, (150, 150))
+
+        imagen = cv2.equalizeHist(imagen)
+
+        return imagen
+
+    # =====================================
+    # ENTRENAMIENTO
+    # =====================================
+
+    print("Procesando fotografias...")
+
+    for identificador, persona in enumerate(
+        sorted(os.listdir(ruta))
+    ):
+
+        carpeta = os.path.join(ruta, persona)
+
+        if not os.path.isdir(carpeta):
+            continue
+
+        rostros_validos = []
+
+        for archivo in archivos_foto(carpeta):
+
+            # Cargar fotografia en color
+            foto = cv2.imread(
+                os.path.join(carpeta, archivo)
+            )
+
+            if foto is None:
+                continue
+
+            # Detectar rostro utilizando GPU
+            caras = detector.detectar(foto)
+
+            # Aceptar solamente un rostro
+            if len(caras) != 1:
+                continue
+
+            x, y, w, h = caras[0]
+
+            if w < 60 or h < 60:
+                continue
+
+            # Convertir a escala de grises
+            gris = cv2.cvtColor(
+                foto, cv2.COLOR_BGR2GRAY
+            )
+
+            # Recortar rostro
+            rostro = gris[y:y+h, x:x+w]
+
+            if rostro.size == 0:
+                continue
+
+            rostro = preparar(rostro)
+
+            rostros_validos.append(rostro)
+
+        seleccionados = seleccionar_rostros(rostros_validos)
+        if seleccionados:
+            nombres[identificador] = persona
+            rostros.extend(seleccionados)
+            etiquetas.extend([identificador] * len(seleccionados))
+
+        print("{}: {} de {} fotografias validas para LBPH".format(
+            persona, len(seleccionados), len(rostros_validos)
+        ))
+
+    # Comprobar entrenamiento
+
+    if not rostros:
+
+        if sin_pantalla:
+            raise RuntimeError("No se encontraron rostros validos")
+
+        messagebox.showwarning(
+            "Aviso",
+            "No se encontraron rostros validos"
+        )
+        return
+
+    modelo.train(
+        rostros,
+        np.array(etiquetas, dtype=np.int32)
+    )
+
+    print("Entrenamiento completado")
+
+    # =====================================
+    # ABRIR CAMARA
+    # =====================================
+
+    camara = cv2.VideoCapture(0)
+
+    camara.set(3, 640)
+    camara.set(4, 480)
+
+    if not camara.isOpened():
+
+        camara.release()
+
+        if sin_pantalla:
+            raise RuntimeError("Camara no disponible")
+
+        messagebox.showerror(
+            "Error",
+            "Camara no disponible"
+        )
+        return
+
+    # =====================================
+    # INTERFAZ GRAFICA
+    # =====================================
+
+    tarea = None
+
+    if sin_pantalla:
+
+        estado = EtiquetaVirtual()
+        instruccion = EtiquetaVirtual()
+        proximidad = EtiquetaVirtual()
+
+    else:
+
+        ventana = tk.Toplevel(ventana_principal)
+
+        ventana.title("YORK - Reconocimiento V3")
+        ventana.geometry("700x720")
+        ventana.configure(bg="#111827")
+        ventana.grab_set()
+
+        tarea = None
+
+        tk.Label(
+            ventana,
+            text="RECONOCIMIENTO FACIAL V3",
+            font=("Arial", 20, "bold"),
+            bg="#111827",
+            fg="white"
+        ).pack(pady=10)
+
+        # Visualizacion de camara
+
+        pantalla = tk.Label(
+            ventana,
+            bg="black"
+        )
+
+        pantalla.pack(pady=5)
+
+        # Estado del reconocimiento
+
+        estado = tk.Label(
+            ventana,
+            text="Buscando rostro...",
+            font=("Arial", 16, "bold"),
+            bg="#111827",
+            fg="white"
+        )
+
+        estado.pack(pady=10)
+
+        instruccion = tk.Label(
+            ventana,
+            text="ACCION: STOP",
+            font=("Arial", 16, "bold"),
+            bg="#111827",
+            fg="#eab308"
+        )
+
+        instruccion.pack(pady=5)
+
+        proximidad = tk.Label(
+            ventana,
+            text="Posicion: -- | Tamano: --",
+            bg="#111827",
+            fg="white"
+        )
+
+        proximidad.pack(pady=5)
+
+
+        # Informacion del entrenamiento
+
+        tk.Label(
+            ventana,
+            text="Personas entrenadas: {}".format(
+                len(set(etiquetas))
+            ),
+            bg="#111827",
+            fg="#94a3b8"
+        ).pack()
+
+        tk.Label(
+            ventana,
+            text="Fotografias validas: {}".format(
+                len(rostros)
+            ),
+            bg="#111827",
+            fg="#94a3b8"
+        ).pack()
+
+        tk.Label(
+            ventana,
+            text="FaceDetect | LBPH | SSD-MobileNet",
+            bg="#111827",
+            fg="#22c55e"
+        ).pack(pady=5)
+
+        # =====================================
+        # RECONOCIMIENTO EN TIEMPO REAL
+        # =====================================
+
+    def calcular_iou(a, b):
+
+        x1 = max(a[0], b[0])
+        y1 = max(a[1], b[1])
+        x2 = min(a[2], b[2])
+        y2 = min(a[3], b[3])
+
+        inter = max(0, x2-x1) * max(0, y2-y1)
+
+        area_a = (a[2]-a[0]) * (a[3]-a[1])
+        area_b = (b[2]-b[0]) * (b[3]-b[1])
+
+        union = area_a + area_b - inter
+
+        return inter / union if union > 0 else 0
+
+
+    def actualizar(captura=None):
+
+        nonlocal tarea
+        nonlocal identidad, objetivo, identidad_fijada
+        nonlocal ultima_confirmacion_facial
+        nonlocal candidato, contador
+        nonlocal ultima_imagen
+        nonlocal ultima_publicacion, ultimo_monitor, ultimo_motivo
+
+        if captura is None:
+            ahora = time.monotonic()
+            correcto, frame = camara.read()
+            fin_captura = time.monotonic()
+        else:
+            ahora, fin_captura, frame = captura
+            correcto = True
+
+        if (
+            ultima_imagen is not None
+            and ahora - ultima_imagen > 1.0
+        ):
+            identidad = None
+            objetivo = None
+            candidato = None
+            contador = 0
+
+        ultima_imagen = ahora
+
+        if correcto:
+
+            alto, ancho = frame.shape[:2]
+
+            # Deteccion de cuerpos
+
+            rgb = cv2.cvtColor(
+                frame, cv2.COLOR_BGR2RGB
+            )
+
+            gpu = jetson_utils.cudaFromNumpy(
+                np.ascontiguousarray(rgb)
+            )
+
+            detecciones = red.Detect(
+                gpu, overlay="none"
+            )
+
+            personas = []
+
+            for d in detecciones:
+
+                if red.GetClassDesc(d.ClassID).lower() != "person":
+                    continue
+
+                caja = (
+                    max(0, int(d.Left)),
+                    max(0, int(d.Top)),
+                    min(ancho, int(d.Right)),
+                    min(alto, int(d.Bottom))
+                )
+
+                if caja[2] > caja[0] and caja[3] > caja[1]:
+                    personas.append(caja)
+
+            # Deteccion facial
+
+            caras = (
+                detector.detectar(frame, gpu=gpu)
+                if not sin_pantalla or len(personas) == 1
+                else []
+            )
+            fin_inferencia = time.monotonic()
+
+
+            coincidencias = []
+            rostro_visible = False
+            distancia_actual = None
+            tiempo_lbph = 0.0
+
+            # Evitar transferir identidad
+            # entre personas diferentes
+
+            escena_univoca = len(personas) == 1 and (
+                not sin_pantalla or len(caras) <= 1
+            )
+            if not escena_univoca:
+
+                identidad = None
+                objetivo = None
+                candidato = None
+                contador = 0
+
+            caras_para_identificar = caras if escena_univoca or not sin_pantalla else ()
+            gris = (
+                cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                if len(caras_para_identificar) > 0
+                else None
+            )
+
+            for x, y, w, h in caras_para_identificar:
+
+                if w < 60 or h < 60:
+                    continue
+
+                rostro = gris[y:y+h, x:x+w]
+
+                if rostro.size == 0:
+                    continue
+
+                inicio_lbph = time.monotonic()
+                identificador, distancia = modelo.predict(preparar(rostro))
+                tiempo_lbph += time.monotonic() - inicio_lbph
+
+                nombre = "Desconocido"
+                color = (0, 0, 255)
+
+                if (
+                    distancia < UMBRAL
+                    and identificador in nombres
+                ):
+                    nombre = nombres[identificador]
+                    color = (0, 255, 255)
+
+                if len(personas) == 1:
+
+                    x1, y1, x2, y2 = personas[0]
+
+                    cx = x + w / 2
+                    cy = y + h / 2
+
+                    pertenece = (
+                        x1 <= cx <= x2
+                        and y1 <= cy <= y1+(y2-y1)*0.6
+                    )
+
+                    if pertenece:
+
+                        rostro_visible = True
+                        distancia_actual = distancia
+
+                        if distancia < UMBRAL and identificador in nombres:
+                            coincidencias.append(nombre)
+
+                cv2.rectangle(
+                    frame, (x,y), (x+w,y+h),
+                    color, 2
+                )
+
+                cv2.putText(
+                    frame,
+                    "{} - {:.1f}".format(
+                        nombre, distancia
+                    ),
+                    (x, max(20,y-10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, color, 2
+                )
+
+            confirmado = False
+            reconfirmando = False
+
+            if escena_univoca:
+
+                cuerpo = personas[0]
+
+                coincidencias = set(coincidencias)
+
+                # Comprobar continuidad corporal
+
+                if identidad is not None:
+
+                    continuidad = (
+                        objetivo is not None
+                        and calcular_iou(
+                            objetivo, cuerpo
+                        ) >= 0.35
+                    )
+
+                    contradiccion = any(
+                        n != identidad
+                        for n in coincidencias
+                    )
+
+                    if not continuidad or contradiccion:
+
+                        identidad = None
+                        objetivo = None
+                        candidato = None
+                        contador = 0
+
+                    else:
+
+                        objetivo = cuerpo
+
+                        confirmado = (
+                            identidad in coincidencias
+                        )
+
+                        if confirmado:
+                            ultima_confirmacion_facial = ahora
+
+                        elif (
+                            ultima_confirmacion_facial is None
+                            or ahora - ultima_confirmacion_facial
+                            > MEMORIA_IDENTIDAD
+                        ):
+                            identidad = None
+                            objetivo = None
+                            candidato = None
+                            contador = 0
+                            ultima_confirmacion_facial = None
+
+                # Identificacion inicial
+
+                if identidad is None:
+
+                    nombre_requerido = identidad_fijada or identidad_solicitada
+                    if len(coincidencias) == 1 and (
+                        nombre_requerido is None or nombre_requerido in coincidencias
+                    ):
+
+                        nombre = next(iter(coincidencias))
+                        reconfirmando = identidad_fijada == nombre
+
+                        if (
+                            nombre == candidato
+                            and objetivo is not None
+                            and calcular_iou(
+                                objetivo, cuerpo
+                            ) >= 0.35
+                        ):
+
+                            contador += 1
+
+                        else:
+
+                            candidato = nombre
+                            contador = 1
+
+                        objetivo = cuerpo
+
+                        if contador >= CONFIRMACIONES:
+
+                            identidad = nombre
+                            confirmado = True
+                            ultima_confirmacion_facial = ahora
+
+                    else:
+
+                        candidato = None
+                        objetivo = None
+                        contador = 0
+
+            # Mostrar cuerpos independientemente del rostro
+
+            for x1, y1, x2, y2 in personas:
+                cv2.rectangle(
+                    frame,
+                    (x1, y1),
+                    (x2, y2),
+                    (255, 191, 0),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    "CUERPO DETECTADO",
+                    (x1, max(20, y1-25)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (255, 191, 0),
+                    2
+                )
+
+            # Mostrar identidad persistente
+
+            if identidad is not None and objetivo is not None:
+
+                x1, y1, x2, y2 = objetivo
+
+                if confirmado:
+
+                    color = (0, 255, 0)
+                    mensaje = "Identidad reconocida"
+                    fg = "#22c55e"
+
+                else:
+
+                    color = (255, 150, 0)
+                    mensaje = "Identidad en seguimiento"
+                    fg = "#38bdf8"
+
+                cv2.rectangle(
+                    frame,
+                    (x1,y1),
+                    (x2,y2),
+                    color, 3
+                )
+
+                cv2.putText(
+                    frame,
+                    identidad,
+                    (x1,max(25,y1-10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,color,2
+                )
+
+                estado.config(
+                    text=mensaje + ": " + identidad,
+                    fg=fg
+                )
+
+            elif contador > 0:
+
+                estado.config(
+                    text="Confirmando identidad: {}/{}".format(
+                        contador, CONFIRMACIONES
+                    ),
+                    fg="#eab308"
+                )
+
+            elif len(personas) > 1:
+
+                estado.config(
+                    text="Varias personas: identidad no asegurada",
+                    fg="#eab308"
+                )
+
+            else:
+
+                estado.config(
+                    text="Buscando identidad...",
+                    fg="#ef4444"
+                )
+
+            # =====================================
+            # SEGUIMIENTO VISUAL SIMULADO
+            # =====================================
+
+            accion = "STOP"
+            detalle = "Sin objetivo"
+
+            zona = int(ancho * 0.10)
+
+            cv2.line(
+                frame,
+                (ancho//2-zona, 0),
+                (ancho//2-zona, alto),
+                (255,255,255), 1
+            )
+
+            cv2.line(
+                frame,
+                (ancho//2+zona, 0),
+                (ancho//2+zona, alto),
+                (255,255,255), 1
+            )
+
+            if identidad is not None and objetivo is not None:
+
+                x1, y1, x2, y2 = objetivo
+
+                centro = (x1+x2)//2
+
+                error = centro-ancho//2
+
+                tamano = (y2-y1)/float(alto)
+
+                cv2.circle(
+                    frame,
+                    (centro,(y1+y2)//2),
+                    6,(0,255,255),-1
+                )
+
+                if tamano >= 0.85:
+
+                    accion = "STOP - MUY CERCA"
+
+                elif error < -zona:
+
+                    accion = "GIRAR IZQUIERDA"
+
+                elif error > zona:
+
+                    accion = "GIRAR DERECHA"
+
+                elif tamano < 0.55:
+
+                    accion = "AVANZAR"
+
+                else:
+
+                    accion = "MANTENER POSICION"
+
+                detalle = (
+                    "Error: {} px | Tamano: {:.1f}%"
+                    .format(error,tamano*100)
+                )
+
+            instruccion.config(
+                text="ACCION: " + accion,
+                fg="#eab308"
+            )
+
+            proximidad.config(text=detalle)
+
+            if sin_pantalla:
+
+                accion_corporal = accion
+                persona_confirmada = identidad if confirmado else None
+                if persona_confirmada is not None:
+                    identidad_fijada = persona_confirmada
+                else:
+                    accion = "STOP"
+                seguimiento_corporal = (
+                    identidad is not None
+                    and objetivo is not None
+                    and escena_univoca
+                    and not confirmado
+                    and ultima_confirmacion_facial is not None
+                    and 0 <= ahora - ultima_confirmacion_facial <= MEMORIA_IDENTIDAD
+                )
+
+                calidad = (
+                    "CONFIRMADA" if persona_confirmada is not None
+                    else "SEGUIMIENTO_CORPORAL" if seguimiento_corporal
+                    else "RECONFIRMANDO" if reconfirmando
+                    else "SIN IDENTIDAD"
+                )
+
+                persona_publicada = persona_confirmada
+
+                if seguimiento_corporal:
+                    persona_publicada = identidad
+                    accion = accion_corporal
+
+                if persona_confirmada is not None:
+                    motivo = "CONFIRMADA"
+                elif len(personas) > 1:
+                    motivo = "MULTIPLES PERSONAS"
+                elif not personas:
+                    motivo = "SIN CUERPO"
+                elif len(caras) > 1:
+                    motivo = "MULTIPLES ROSTROS"
+                elif (
+                    identidad is not None
+                    and objetivo is not None
+                    and not confirmado
+                ):
+                    motivo = "IDENTIDAD CONSERVADA TEMPORALMENTE"
+                elif not caras:
+                    motivo = "SIN ROSTRO"
+                elif distancia_actual is None:
+                    motivo = "ROSTRO PEQUENO O NO ASOCIADO"
+                elif distancia_actual >= UMBRAL:
+                    motivo = "CONFIANZA LBPH INSUFICIENTE"
+                elif reconfirmando:
+                    motivo = "RECONFIRMANDO MISMO OBJETIVO"
+                else:
+                    motivo = "IDENTIDAD NO COINCIDE O CONFIRMACION PENDIENTE"
+
+                print(
+                    "[VISION] Persona: {} | ACCION: {} | TIEMPO: {:.6f} | SESION: {} | CALIDAD: {}"
+                    .format(json.dumps(persona_publicada), accion, ahora,
+                            sesion_vision or "independiente", calidad),
+                    flush=True
+                )
+                publicada = time.monotonic()
+                if motivo != ultimo_motivo:
+                    detalle_lbph = " | LBPH {:.1f}".format(distancia_actual) if distancia_actual is not None else ""
+                    print("[VISION] MOTIVO {} {} | cuerpos={} | rostros={}{}".format(
+                        sesion_vision or "independiente", motivo, len(personas), len(caras), detalle_lbph
+                    ), flush=True)
+                    ultimo_motivo = motivo
+                intervalo = publicada - ultima_publicacion if ultima_publicacion else 0
+                ultima_publicacion = publicada
+                resumen_vision.append((
+                    fin_captura - ahora, fin_inferencia - fin_captura,
+                    publicada - ahora, intervalo, tiempo_lbph
+                ))
+                if len(resumen_vision) >= 10:
+                    campos = zip(*resumen_vision)
+                    total_intervalos = sum(m[3] for m in resumen_vision)
+                    cuenta = sum(m[3] > 0 for m in resumen_vision)
+                    fps = cuenta / total_intervalos if total_intervalos else 0
+                    print("[VISION] FPS {} {:.1f} | ms max captura/inferencia/publicacion/intervalo/LBPH: ".format(
+                          sesion_vision or "independiente", fps) +
+                          "/".join("{:.1f}".format(max(campo) * 1000) for campo in campos),
+                          flush=True)
+                    resumen_vision.clear()
+
+                # Limitar el trabajo de la vista sin limitar las detecciones.
+                if ruta_monitor and publicada - ultimo_monitor >= 0.50:
+                    publicar_ultimo(imagenes_monitor, frame)
+                    ultimo_monitor = publicada
+
+            else:
+
+                imagen = cv2.resize(
+                    frame,(480,360)
+                )
+
+                imagen = cv2.cvtColor(
+                    imagen,cv2.COLOR_BGR2RGB
+                )
+
+                imagen = ImageTk.PhotoImage(
+                    Image.fromarray(imagen)
+                )
+
+                pantalla.configure(image=imagen)
+                pantalla.image = imagen
+
+        else:
+
+            identidad = None
+            objetivo = None
+            candidato = None
+            contador = 0
+
+            estado.config(
+                text="Error de camara",
+                fg="#ef4444"
+            )
+
+            instruccion.config(text="ACCION: STOP")
+            proximidad.config(text="Sin datos")
+
+            if sin_pantalla:
+
+                print(
+                    "[VISION] ERROR {} CAMARA SIN DATOS".format(sesion_vision or "independiente"),
+                    flush=True
+                )
+
+                raise RuntimeError("CAMARA SIN DATOS")
+
+
+        if not sin_pantalla:
+            tarea = ventana.after(50, actualizar)
+
+    # =====================================
+    # CERRAR PROGRAMA
+    # =====================================
+
+    if sin_pantalla:
+
+        precarga = "--precargar" in sys.argv
+
+        comandos = queue.Queue()
+
+        activo = not precarga
+        activado_desde = time.monotonic()
+        capturas = queue.Queue(maxsize=1)
+        cerrar_captura = threading.Event()
+        captura_activa = threading.Event()
+        error_captura = threading.Event()
+        if activo:
+            captura_activa.set()
+
+        def capturar():
+            # La camara tiene un solo lector. Una captura nueva sustituye a la
+            # pendiente mientras el consumidor ejecuta la inferencia.
+            try:
+                while not cerrar_captura.is_set():
+                    inicio = time.monotonic()
+                    correcto, frame = camara.read()
+                    fin = time.monotonic()
+                    if not correcto:
+                        error_captura.set()
+                        return
+                    if captura_activa.is_set():
+                        publicar_ultimo(capturas, (inicio, fin, frame))
+                    else:
+                        cerrar_captura.wait(0.05)
+            except Exception:
+                error_captura.set()
+            finally:
+                camara.release()
+
+        def recibir_comandos():
+
+            for linea in sys.stdin:
+
+                comandos.put(linea.strip())
+
+            comandos.put("SALIR")
+
+        if precarga:
+
+            hilo = threading.Thread(
+                target=recibir_comandos,
+                daemon=True
+            )
+
+            hilo.start()
+
+        # Ejecutar las primeras inferencias antes de anunciar disponibilidad:
+        # TensorRT puede tardar varios segundos en calentar ambos motores.
+        print("[VISION] CALENTANDO DETECTORES", flush=True)
+        try:
+            correcto, primera_imagen = camara.read()
+            if not correcto:
+                raise RuntimeError("CAMARA SIN DATOS EN PRECARGA")
+            rgb = cv2.cvtColor(primera_imagen, cv2.COLOR_BGR2RGB)
+            gpu = jetson_utils.cudaFromNumpy(np.ascontiguousarray(rgb))
+            red.Detect(gpu, overlay="none")
+            detector.detectar(primera_imagen, gpu=gpu)
+            modelo.predict(rostros[0])
+            del primera_imagen, rgb, gpu
+        except Exception:
+            camara.release()
+            raise
+
+        hilo_captura = threading.Thread(target=capturar, daemon=True)
+        hilo_captura.start()
+
+        hilo_monitor = None
+        if ruta_monitor:
+            hilo_monitor = threading.Thread(target=publicar_monitor, daemon=True)
+            hilo_monitor.start()
+
+        print("[VISION] SEGUIMIENTO LISTO", flush=True)
+
+        if precarga:
+
+            print("[VISION] IA EN ESPERA", flush=True)
+
+        try:
+
+            while True:
+
+                salir = False
+
+                while not comandos.empty():
+
+                    comando = comandos.get_nowait()
+
+                    if comando == "SALIR":
+
+                        salir = True
+                        break
+
+                    operacion, _, argumento = comando.partition(" ")
+                    if operacion in ("ACTIVAR", "PAUSAR"):
+                        token, _, objetivo_json = argumento.partition(" ")
+                        if not token:
+                            continue
+                        if operacion == "PAUSAR" and token != sesion_vision:
+                            continue
+                        if operacion == "ACTIVAR":
+                            sesion_vision = token
+                            identidad_solicitada = json.loads(objetivo_json)
+                            if identidad_solicitada is not None and identidad_solicitada not in nombres.values():
+                                activo = False
+                                captura_activa.clear()
+                                print("[VISION] ERROR {} OBJETIVO SIN ENTRENAR".format(token), flush=True)
+                                continue
+                        else:
+                            identidad_solicitada = None
+
+                        identidad_fijada = None
+                        identidad = None
+                        objetivo = None
+                        candidato = None
+                        contador = 0
+                        ultima_imagen = None
+                        ultima_publicacion = None
+                        ultimo_monitor = 0.0
+                        ultimo_motivo = None
+                        resumen_vision.clear()
+
+                        activo = operacion == "ACTIVAR"
+
+                        if activo:
+
+                            activado_desde = time.monotonic()
+                            captura_activa.set()
+                            print(
+                                "[VISION] BUSCANDO OBJETIVO " + token,
+                                flush=True
+                            )
+
+                        else:
+
+                            captura_activa.clear()
+                            print(
+                                "[VISION] STOP - IA EN ESPERA " + token,
+                                flush=True
+                            )
+                            sesion_vision = None
+
+                if salir:
+                    break
+
+                if error_captura.is_set():
+                    print("[VISION] ERROR {} CAMARA DESCONECTADA".format(sesion_vision or "independiente"), flush=True)
+                    raise RuntimeError("CAMARA DESCONECTADA")
+
+                if not activo:
+                    cerrar_captura.wait(0.05)
+                    continue
+
+                try:
+                    captura = capturas.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+
+                if captura[0] >= activado_desde:
+                    actualizar(captura)
+
+        except KeyboardInterrupt:
+
+            pass
+
+        finally:
+
+            cerrar_captura.set()
+            cerrar_monitor.set()
+            if hilo_monitor is not None:
+                hilo_monitor.join(timeout=1)
+            hilo_captura.join(timeout=1)
+
+            if sesion_vision is not None:
+                print("[VISION] STOP " + sesion_vision, flush=True)
+
+        return
+
+    def cerrar():
+
+        if tarea is not None:
+
+            ventana.after_cancel(tarea)
+
+        camara.release()
+
+        ventana.destroy()
+
+    tk.Button(
+        ventana,
+        text="VOLVER AL MENU",
+        font=("Arial", 12, "bold"),
+        bg="#334155",
+        fg="white",
+        command=cerrar
+    ).pack(pady=10)
+
+    ventana.protocol(
+        "WM_DELETE_WINDOW",
+        cerrar
+    )
+
+    actualizar()
+
+
+if __name__ == "__main__":
+
+    abrir_reconocimiento(sin_pantalla=True)

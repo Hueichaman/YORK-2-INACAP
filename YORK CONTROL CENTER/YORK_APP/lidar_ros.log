@@ -1,0 +1,59 @@
+[0m[ INFO] [1797253833.265761872]: LDLiDAR SDK Pack Version is: v3.0.3[0m
+[0m[ INFO] [1797253833.270212861]: ROS params input:[0m
+[0m[ INFO] [1797253833.270263122]: <product_name>: LDLiDAR_LD06[0m
+[0m[ INFO] [1797253833.270296455]: <topic_name>: scan[0m
+[0m[ INFO] [1797253833.270328538]: <frame_id>: base_laser[0m
+[0m[ INFO] [1797253833.270375465]: <port_name>: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0[0m
+[0m[ INFO] [1797253833.270416663]: <port_baudrate>: 230400[0m
+[0m[ INFO] [1797253833.270454372]: <laser_scan_dir>: Counterclockwise[0m
+[0m[ INFO] [1797253833.270491715]: <enable_angle_crop_func>: false[0m
+[0m[ INFO] [1797253833.270538278]: <angle_crop_min>: 135.000000[0m
+[0m[ INFO] [1797253833.270582184]: <angle_crop_max>: 225.000000[0m
+[LDS][INFO][1797253833.272268122][Actual BaudRate reported:230400]
+[0m[ INFO] [1797253833.272929736]: ldlidar node start is success[0m
+[0m[ INFO] [1797253833.278495569]: ldlidar communication is normal.[0m
+[0m[ INFO] [1797253833.281426351]: Publish topic message:ldlidar scan data .[0m
+... logging to /home/robot-york/.ros/log/bb4484c6-f7bf-11f1-bcd0-48b02dd41260/roslaunch-robotyork-desktop-6823.log
+Checking log directory for disk usage. This may take a while.
+Press Ctrl-C to interrupt
+Done checking log file disk usage. Usage is <1GB.
+]2;/home/robot-york/ldlidar_ros_ws/src/ldlidar_stl_ros/launch/ld06.launch
+[1mstarted roslaunch server http://robotyork-desktop:40535/[0m
+
+SUMMARY
+========
+
+PARAMETERS
+ * /LD06/angle_crop_max: 225.0
+ * /LD06/angle_crop_min: 135.0
+ * /LD06/enable_angle_crop_func: False
+ * /LD06/frame_id: base_laser
+ * /LD06/laser_scan_dir: True
+ * /LD06/port_baudrate: 230400
+ * /LD06/port_name: /dev/serial/by-id...
+ * /LD06/product_name: LDLiDAR_LD06
+ * /LD06/topic_name: scan
+ * /rosdistro: melodic
+ * /rosversion: 1.14.13
+
+NODES
+  /
+    LD06 (ldlidar_stl_ros/ldlidar_stl_ros_node)
+    base_to_laser (tf2_ros/static_transform_publisher)
+
+auto-starting new master
+[1mprocess[master]: started with pid [6977][0m
+[1mROS_MASTER_URI=http://localhost:11311[0m
+]2;/home/robot-york/ldlidar_ros_ws/src/ldlidar_stl_ros/launch/ld06.launch http://localhost:11311
+[1msetting /run_id to bb4484c6-f7bf-11f1-bcd0-48b02dd41260[0m
+[1mprocess[rosout-1]: started with pid [7001][0m
+started core service [/rosout]
+[1mprocess[LD06-2]: started with pid [7004][0m
+[1mprocess[base_to_laser-3]: started with pid [7005][0m
+[base_to_laser-3] killing on exit
+[LD06-2] killing on exit
+[rosout-1] killing on exit
+[master] killing on exit
+shutting down processing monitor...
+... shutting down processing monitor complete
+[1mdone[0m

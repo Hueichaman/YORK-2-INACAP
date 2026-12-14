@@ -1,0 +1,922 @@
+# -*- coding: utf-8 -*-
+
+import tkinter as tk
+from tkinter import messagebox
+from PIL import Image, ImageTk
+from detector_facial import DetectorFacial
+
+import cv2
+import numpy as np
+import os
+import json
+import sys
+import queue
+import threading
+import time
+import jetson_inference
+import jetson_utils
+
+
+def abrir_reconocimiento(ventana_principal=None,
+                          sin_pantalla=False):
+
+    class EtiquetaVirtual:
+
+        def config(self, **datos):
+            pass
+
+    ultima_accion = None
+
+    # =====================================
+    # CONFIGURACION
+    # =====================================
+
+    UMBRAL = 75
+    CONFIRMACIONES = 3
+
+    identidad_solicitada = None
+    identidad = None
+    objetivo = None
+    candidato = None
+    contador = 0
+    ultima_imagen = None
+
+    ruta = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "personas"
+    )
+
+    # Comprobar registros
+    if not os.path.isdir(ruta):
+
+        if sin_pantalla:
+            raise RuntimeError("No hay personas registradas")
+
+        messagebox.showwarning(
+            "Aviso",
+            "No hay personas registradas"
+        )
+        return
+
+    # =====================================
+    # CARGAR DETECTOR NEURONAL
+    # =====================================
+
+    print("Cargando FaceDetect...")
+
+    detector = DetectorFacial()
+
+    print("Cargando SSD-MobileNet V2...")
+
+    red = jetson_inference.detectNet(
+        "ssd-mobilenet-v2",
+        threshold=0.5
+    )
+
+    # Crear modelo LBPH compatible con OpenCV 3.2
+
+    if hasattr(cv2.face, "LBPHFaceRecognizer_create"):
+
+        modelo = cv2.face.LBPHFaceRecognizer_create()
+
+    elif hasattr(cv2.face, "createLBPHFaceRecognizer"):
+
+        modelo = cv2.face.createLBPHFaceRecognizer()
+
+    else:
+
+        if sin_pantalla:
+            raise RuntimeError("LBPH no disponible")
+
+        messagebox.showerror(
+            "Error",
+            "LBPH no disponible"
+        )
+        return
+
+    rostros = []
+    etiquetas = []
+    nombres = {}
+
+    # =====================================
+    # PREPARAR ROSTRO
+    # =====================================
+
+    def preparar(imagen):
+
+        imagen = cv2.resize(imagen, (150, 150))
+
+        imagen = cv2.equalizeHist(imagen)
+
+        return imagen
+
+    # =====================================
+    # ENTRENAMIENTO
+    # =====================================
+
+    print("Procesando fotografias...")
+
+    for identificador, persona in enumerate(
+        sorted(os.listdir(ruta))
+    ):
+
+        carpeta = os.path.join(ruta, persona)
+
+        if not os.path.isdir(carpeta):
+            continue
+
+        validas = 0
+
+        for archivo in sorted(os.listdir(carpeta)):
+
+            # Cargar fotografia en color
+            foto = cv2.imread(
+                os.path.join(carpeta, archivo)
+            )
+
+            if foto is None:
+                continue
+
+            # Detectar rostro utilizando GPU
+            caras = detector.detectar(foto)
+
+            # Aceptar solamente un rostro
+            if len(caras) != 1:
+                continue
+
+            x, y, w, h = caras[0]
+
+            if w < 60 or h < 60:
+                continue
+
+            # Convertir a escala de grises
+            gris = cv2.cvtColor(
+                foto, cv2.COLOR_BGR2GRAY
+            )
+
+            # Recortar rostro
+            rostro = gris[y:y+h, x:x+w]
+
+            if rostro.size == 0:
+                continue
+
+            rostro = preparar(rostro)
+
+            rostros.append(rostro)
+            etiquetas.append(identificador)
+
+            validas += 1
+
+        if validas:
+            nombres[identificador] = persona
+
+        print(
+            "{}: {} fotografias validas".format(
+                persona, validas
+            )
+        )
+
+    # Comprobar entrenamiento
+
+    if not rostros:
+
+        if sin_pantalla:
+            raise RuntimeError("No se encontraron rostros validos")
+
+        messagebox.showwarning(
+            "Aviso",
+            "No se encontraron rostros validos"
+        )
+        return
+
+    modelo.train(
+        rostros,
+        np.array(etiquetas, dtype=np.int32)
+    )
+
+    print("Entrenamiento completado")
+
+    # =====================================
+    # ABRIR CAMARA
+    # =====================================
+
+    camara = cv2.VideoCapture(0)
+
+    camara.set(3, 640)
+    camara.set(4, 480)
+
+    if not camara.isOpened():
+
+        camara.release()
+
+        if sin_pantalla:
+            raise RuntimeError("Camara no disponible")
+
+        messagebox.showerror(
+            "Error",
+            "Camara no disponible"
+        )
+        return
+
+    # =====================================
+    # INTERFAZ GRAFICA
+    # =====================================
+
+    tarea = None
+
+    if sin_pantalla:
+
+        estado = EtiquetaVirtual()
+        instruccion = EtiquetaVirtual()
+        proximidad = EtiquetaVirtual()
+
+    else:
+
+        ventana = tk.Toplevel(ventana_principal)
+
+        ventana.title("YORK - Reconocimiento V3")
+        ventana.geometry("700x720")
+        ventana.configure(bg="#111827")
+        ventana.grab_set()
+
+        tarea = None
+
+        tk.Label(
+            ventana,
+            text="RECONOCIMIENTO FACIAL V3",
+            font=("Arial", 20, "bold"),
+            bg="#111827",
+            fg="white"
+        ).pack(pady=10)
+
+        # Visualizacion de camara
+
+        pantalla = tk.Label(
+            ventana,
+            bg="black"
+        )
+
+        pantalla.pack(pady=5)
+
+        # Estado del reconocimiento
+
+        estado = tk.Label(
+            ventana,
+            text="Buscando rostro...",
+            font=("Arial", 16, "bold"),
+            bg="#111827",
+            fg="white"
+        )
+
+        estado.pack(pady=10)
+
+        instruccion = tk.Label(
+            ventana,
+            text="ACCION: STOP",
+            font=("Arial", 16, "bold"),
+            bg="#111827",
+            fg="#eab308"
+        )
+
+        instruccion.pack(pady=5)
+
+        proximidad = tk.Label(
+            ventana,
+            text="Posicion: -- | Tamano: --",
+            bg="#111827",
+            fg="white"
+        )
+
+        proximidad.pack(pady=5)
+
+
+        # Informacion del entrenamiento
+
+        tk.Label(
+            ventana,
+            text="Personas entrenadas: {}".format(
+                len(set(etiquetas))
+            ),
+            bg="#111827",
+            fg="#94a3b8"
+        ).pack()
+
+        tk.Label(
+            ventana,
+            text="Fotografias validas: {}".format(
+                len(rostros)
+            ),
+            bg="#111827",
+            fg="#94a3b8"
+        ).pack()
+
+        tk.Label(
+            ventana,
+            text="FaceDetect | LBPH | SSD-MobileNet",
+            bg="#111827",
+            fg="#22c55e"
+        ).pack(pady=5)
+
+        # =====================================
+        # RECONOCIMIENTO EN TIEMPO REAL
+        # =====================================
+
+    def calcular_iou(a, b):
+
+        x1 = max(a[0], b[0])
+        y1 = max(a[1], b[1])
+        x2 = min(a[2], b[2])
+        y2 = min(a[3], b[3])
+
+        inter = max(0, x2-x1) * max(0, y2-y1)
+
+        area_a = (a[2]-a[0]) * (a[3]-a[1])
+        area_b = (b[2]-b[0]) * (b[3]-b[1])
+
+        union = area_a + area_b - inter
+
+        return inter / union if union > 0 else 0
+
+
+    def actualizar():
+
+        nonlocal tarea
+        nonlocal identidad, objetivo
+        nonlocal candidato, contador
+        nonlocal ultima_imagen
+        nonlocal ultima_accion
+
+        ahora = time.monotonic()
+
+        if (
+            ultima_imagen is not None
+            and ahora - ultima_imagen > 1.0
+        ):
+            identidad = None
+            objetivo = None
+            candidato = None
+            contador = 0
+
+        ultima_imagen = ahora
+
+        correcto, frame = camara.read()
+
+        if correcto:
+
+            alto, ancho = frame.shape[:2]
+
+            # Deteccion de cuerpos
+
+            rgb = cv2.cvtColor(
+                frame, cv2.COLOR_BGR2RGB
+            )
+
+            gpu = jetson_utils.cudaFromNumpy(
+                np.ascontiguousarray(rgb)
+            )
+
+            detecciones = red.Detect(
+                gpu, overlay="none"
+            )
+
+            personas = []
+
+            for d in detecciones:
+
+                if red.GetClassDesc(d.ClassID).lower() != "person":
+                    continue
+
+                caja = (
+                    max(0, int(d.Left)),
+                    max(0, int(d.Top)),
+                    min(ancho, int(d.Right)),
+                    min(alto, int(d.Bottom))
+                )
+
+                if caja[2] > caja[0] and caja[3] > caja[1]:
+                    personas.append(caja)
+
+            # Deteccion facial
+
+            caras = detector.detectar(frame)
+
+            gris = cv2.cvtColor(
+                frame, cv2.COLOR_BGR2GRAY
+            )
+
+            coincidencias = []
+            rostro_visible = False
+            distancia_actual = None
+
+            # Evitar transferir identidad
+            # entre personas diferentes
+
+            if len(personas) != 1:
+
+                identidad = None
+                objetivo = None
+                candidato = None
+                contador = 0
+
+            for x, y, w, h in caras:
+
+                if w < 60 or h < 60:
+                    continue
+
+                rostro = gris[y:y+h, x:x+w]
+
+                if rostro.size == 0:
+                    continue
+
+                identificador, distancia = modelo.predict(
+                    preparar(rostro)
+                )
+
+                nombre = "Desconocido"
+                color = (0, 0, 255)
+
+                if (
+                    distancia < UMBRAL
+                    and identificador in nombres
+                ):
+                    nombre = nombres[identificador]
+                    color = (0, 255, 255)
+
+                if len(personas) == 1:
+
+                    x1, y1, x2, y2 = personas[0]
+
+                    cx = x + w / 2
+                    cy = y + h / 2
+
+                    pertenece = (
+                        x1 <= cx <= x2
+                        and y1 <= cy <= y1+(y2-y1)*0.6
+                    )
+
+                    if pertenece:
+
+                        rostro_visible = True
+                        distancia_actual = distancia
+
+                        if distancia < UMBRAL and identificador in nombres:
+                            coincidencias.append(nombre)
+
+                cv2.rectangle(
+                    frame, (x,y), (x+w,y+h),
+                    color, 2
+                )
+
+                cv2.putText(
+                    frame,
+                    "{} - {:.1f}".format(
+                        nombre, distancia
+                    ),
+                    (x, max(20,y-10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, color, 2
+                )
+
+            confirmado = False
+
+            if len(personas) == 1:
+
+                cuerpo = personas[0]
+
+                coincidencias = set(coincidencias)
+
+                # Comprobar continuidad corporal
+
+                if identidad is not None:
+
+                    continuidad = (
+                        objetivo is not None
+                        and calcular_iou(
+                            objetivo, cuerpo
+                        ) >= 0.35
+                    )
+
+                    contradiccion = any(
+                        n != identidad
+                        for n in coincidencias
+                    )
+
+                    if not continuidad or contradiccion:
+
+                        identidad = None
+                        objetivo = None
+                        candidato = None
+                        contador = 0
+
+                    else:
+
+                        objetivo = cuerpo
+
+                        confirmado = (
+                            identidad in coincidencias
+                        )
+
+                # Identificacion inicial
+
+                if identidad is None:
+
+                    if len(coincidencias) == 1 and (
+                        identidad_solicitada is None
+                        or identidad_solicitada in coincidencias
+                    ):
+
+                        nombre = next(iter(coincidencias))
+
+                        if (
+                            nombre == candidato
+                            and objetivo is not None
+                            and calcular_iou(
+                                objetivo, cuerpo
+                            ) >= 0.35
+                        ):
+
+                            contador += 1
+
+                        else:
+
+                            candidato = nombre
+                            contador = 1
+
+                        objetivo = cuerpo
+
+                        if contador >= CONFIRMACIONES:
+
+                            identidad = nombre
+                            confirmado = True
+
+                    else:
+
+                        candidato = None
+                        objetivo = None
+                        contador = 0
+
+            # Mostrar identidad persistente
+
+            if identidad is not None and objetivo is not None:
+
+                x1, y1, x2, y2 = objetivo
+
+                if confirmado:
+
+                    color = (0, 255, 0)
+                    mensaje = "Identidad reconocida"
+                    fg = "#22c55e"
+
+                else:
+
+                    color = (255, 150, 0)
+                    mensaje = "Identidad en seguimiento"
+                    fg = "#38bdf8"
+
+                cv2.rectangle(
+                    frame,
+                    (x1,y1),
+                    (x2,y2),
+                    color, 3
+                )
+
+                cv2.putText(
+                    frame,
+                    identidad,
+                    (x1,max(25,y1-10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,color,2
+                )
+
+                estado.config(
+                    text=mensaje + ": " + identidad,
+                    fg=fg
+                )
+
+            elif contador > 0:
+
+                estado.config(
+                    text="Confirmando identidad: {}/{}".format(
+                        contador, CONFIRMACIONES
+                    ),
+                    fg="#eab308"
+                )
+
+            elif len(personas) > 1:
+
+                estado.config(
+                    text="Varias personas: identidad no asegurada",
+                    fg="#eab308"
+                )
+
+            else:
+
+                estado.config(
+                    text="Buscando identidad...",
+                    fg="#ef4444"
+                )
+
+            # =====================================
+            # SEGUIMIENTO VISUAL SIMULADO
+            # =====================================
+
+            accion = "STOP"
+            detalle = "Sin objetivo"
+
+            zona = int(ancho * 0.10)
+
+            cv2.line(
+                frame,
+                (ancho//2-zona, 0),
+                (ancho//2-zona, alto),
+                (255,255,255), 1
+            )
+
+            cv2.line(
+                frame,
+                (ancho//2+zona, 0),
+                (ancho//2+zona, alto),
+                (255,255,255), 1
+            )
+
+            if identidad is not None and objetivo is not None:
+
+                x1, y1, x2, y2 = objetivo
+
+                centro = (x1+x2)//2
+
+                error = centro-ancho//2
+
+                tamano = (y2-y1)/float(alto)
+
+                cv2.circle(
+                    frame,
+                    (centro,(y1+y2)//2),
+                    6,(0,255,255),-1
+                )
+
+                if tamano >= 0.85:
+
+                    accion = "STOP - MUY CERCA"
+
+                elif error < -zona:
+
+                    accion = "GIRAR IZQUIERDA"
+
+                elif error > zona:
+
+                    accion = "GIRAR DERECHA"
+
+                elif tamano < 0.55:
+
+                    accion = "AVANZAR"
+
+                else:
+
+                    accion = "MANTENER POSICION"
+
+                detalle = (
+                    "Error: {} px | Tamano: {:.1f}%"
+                    .format(error,tamano*100)
+                )
+
+            instruccion.config(
+                text="ACCION: " + accion,
+                fg="#eab308"
+            )
+
+            proximidad.config(text=detalle)
+
+            if sin_pantalla:
+
+                ruta_monitor = os.environ.get("YORK_MONITOR")
+
+                if ruta_monitor:
+
+                    try:
+
+                        vista = cv2.resize(frame, (480, 360))
+
+                        correcto_jpg, jpg = cv2.imencode(
+                            ".jpg", vista,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 70]
+                        )
+
+                        if correcto_jpg:
+
+                            with open(ruta_monitor + ".tmp", "wb") as f:
+                                f.write(jpg.tobytes())
+
+                            os.replace(
+                                ruta_monitor + ".tmp",
+                                ruta_monitor
+                            )
+
+                    except OSError:
+                        pass
+
+                persona_confirmada = identidad if confirmado and len(caras) == 1 else None
+                if persona_confirmada is None:
+                    accion = "STOP"
+
+                salida = (persona_confirmada, accion)
+
+                if True:
+
+                    print(
+                        "[VISION] Persona: {} | ACCION: {} | TIEMPO: {:.6f}"
+                        .format(json.dumps(persona_confirmada), accion, ahora),
+                        flush=True
+                    )
+
+                    ultima_accion = salida
+
+            else:
+
+                imagen = cv2.resize(
+                    frame,(480,360)
+                )
+
+                imagen = cv2.cvtColor(
+                    imagen,cv2.COLOR_BGR2RGB
+                )
+
+                imagen = ImageTk.PhotoImage(
+                    Image.fromarray(imagen)
+                )
+
+                pantalla.configure(image=imagen)
+                pantalla.image = imagen
+
+        else:
+
+            identidad = None
+            objetivo = None
+            candidato = None
+            contador = 0
+
+            estado.config(
+                text="Error de camara",
+                fg="#ef4444"
+            )
+
+            instruccion.config(text="ACCION: STOP")
+            proximidad.config(text="Sin datos")
+
+            if sin_pantalla:
+
+                print(
+                    "[VISION] ERROR DE CAMARA",
+                    flush=True
+                )
+
+                raise RuntimeError("CAMARA SIN DATOS")
+
+
+        if not sin_pantalla:
+            tarea = ventana.after(50, actualizar)
+
+    # =====================================
+    # CERRAR PROGRAMA
+    # =====================================
+
+    if sin_pantalla:
+
+        precarga = "--precargar" in sys.argv
+
+        comandos = queue.Queue()
+
+        activo = not precarga
+
+        def recibir_comandos():
+
+            for linea in sys.stdin:
+
+                comandos.put(linea.strip())
+
+            comandos.put("SALIR")
+
+        if precarga:
+
+            hilo = threading.Thread(
+                target=recibir_comandos,
+                daemon=True
+            )
+
+            hilo.start()
+
+        print("[VISION] SEGUIMIENTO LISTO", flush=True)
+
+        if precarga:
+
+            print("[VISION] IA EN ESPERA", flush=True)
+
+        try:
+
+            while True:
+
+                salir = False
+
+                while not comandos.empty():
+
+                    comando = comandos.get_nowait()
+
+                    if comando == "SALIR":
+
+                        salir = True
+                        break
+
+                    if comando.startswith("ACTIVAR ") or comando == "PAUSAR":
+
+                        identidad_solicitada = None
+                        if comando.startswith("ACTIVAR "):
+                            identidad_solicitada = json.loads(comando.split(" ", 1)[1])
+                            if identidad_solicitada is not None and identidad_solicitada not in nombres.values():
+                                activo = False
+                                print("[VISION] ERROR OBJETIVO SIN ENTRENAR", flush=True)
+                                continue
+
+                        identidad = None
+                        objetivo = None
+                        candidato = None
+                        contador = 0
+                        ultima_imagen = None
+                        ultima_accion = None
+
+                        activo = comando.startswith("ACTIVAR ")
+
+                        if activo:
+
+                            print(
+                                "[VISION] BUSCANDO OBJETIVO",
+                                flush=True
+                            )
+
+                        else:
+
+                            print(
+                                "[VISION] STOP - IA EN ESPERA",
+                                flush=True
+                            )
+
+                if salir:
+                    break
+
+                if activo:
+
+                    actualizar()
+
+                else:
+
+                    # Mantener la camara disponible
+                    # sin ejecutar las redes neuronales.
+
+                    correcto, _ = camara.read()
+
+                    if not correcto:
+                        raise RuntimeError("CAMARA DESCONECTADA")
+
+                time.sleep(0.05)
+
+        except KeyboardInterrupt:
+
+            pass
+
+        finally:
+
+            camara.release()
+
+            print("[VISION] STOP", flush=True)
+
+        return
+
+    def cerrar():
+
+        if tarea is not None:
+
+            ventana.after_cancel(tarea)
+
+        camara.release()
+
+        ventana.destroy()
+
+    tk.Button(
+        ventana,
+        text="VOLVER AL MENU",
+        font=("Arial", 12, "bold"),
+        bg="#334155",
+        fg="white",
+        command=cerrar
+    ).pack(pady=10)
+
+    ventana.protocol(
+        "WM_DELETE_WINDOW",
+        cerrar
+    )
+
+    actualizar()
+
+
+if __name__ == "__main__":
+
+    abrir_reconocimiento(sin_pantalla=True)

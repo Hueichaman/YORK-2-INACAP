@@ -1,0 +1,10 @@
+{
+    "inicio_automatico": true,
+    "inicio_seguimiento": true,
+    "inicio_voz": true,
+    "inicio_manual": true,
+    "mapa_automatico": false,
+    "trayectoria": true,
+    "radio": true,
+    "zoom": 1.0
+}

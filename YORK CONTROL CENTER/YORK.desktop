@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YORK Control Center
+Comment=Sistema de control del robot YORK
+Exec=/bin/bash "/home/robot-york/Desktop/YORK CONTROL CENTER/YORK_APP/iniciar_york_final.sh"
+Icon=applications-engineering
+Terminal=false
+Categories=Utility;
+Path=/home/robot-york/Desktop/YORK CONTROL CENTER/YORK_APP

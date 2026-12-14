@@ -1,0 +1,769 @@
+# -*- coding: utf-8 -*-
+
+import tkinter as tk
+from tkinter import messagebox
+import os
+import sys
+import subprocess
+from registro_personas import abrir_registro
+import threading
+import queue
+import signal
+import time
+import tempfile
+from PIL import Image, ImageTk
+
+
+def abrir_autonomo(ventana_principal, diagnostico=False):
+
+    ruta = os.path.dirname(os.path.abspath(__file__))
+
+    proceso = None
+    mensajes = queue.Queue()
+
+    carpeta_monitor = tempfile.TemporaryDirectory(
+        prefix="york_monitor_",
+        dir="/dev/shm"
+    )
+
+    ruta_monitor = os.path.join(
+        carpeta_monitor.name, "camara.jpg"
+    )
+
+    ultima_vista = 0
+
+    deteniendo = False
+    cerrar_pendiente = False
+    inicio_parada = 0
+
+    fondo = "#111827"
+    panel = "#1e293b"
+    verde = "#22c55e"
+    amarillo = "#eab308"
+    rojo = "#ef4444"
+
+    # =====================================
+    # VENTANA
+    # =====================================
+
+    anterior = getattr(
+        ventana_principal, "ventana_autonoma", None
+    )
+
+    if anterior is not None and anterior.winfo_exists():
+
+        anterior.lift()
+        anterior.focus_force()
+        return
+
+    ventana = tk.Toplevel(ventana_principal)
+
+    ventana_principal.ventana_autonoma = ventana
+
+    ventana.title(
+        "YORK - Diagnostico y pruebas"
+        if diagnostico else
+        "YORK - Modo autonomo V4.0"
+    )
+    ancho = min(1440, ventana.winfo_screenwidth() - 40)
+    alto = min(950, ventana.winfo_screenheight() - 50)
+
+    ventana.geometry("{}x{}".format(ancho, alto))
+    ventana.minsize(650, 550)
+    ventana.configure(bg=fondo)
+    ventana.resizable(True, True)
+    ventana.grab_set()
+    ventana.columnconfigure(0, weight=1)
+    ventana.rowconfigure(1, weight=1)
+
+    cabecera = tk.Frame(ventana, bg=fondo)
+    cabecera.grid(row=0, column=0, sticky="ew", padx=12, pady=(9, 4))
+    tk.Label(
+        cabecera,
+        text="Diagnóstico y pruebas" if diagnostico else "Modo autónomo",
+        font=("Arial", 17, "bold"), bg=fondo, fg="white"
+    ).pack(anchor="w")
+    componentes = tk.Frame(cabecera, bg=fondo)
+    componentes.pack(fill="x", pady=(5, 4))
+    indicadores = {}
+
+    nombres_componentes = (
+        "ESP32 CFV2", "LiDAR de seguridad", "Hector y orientación",
+        "Inteligencia artificial", "Reconocimiento de voz"
+    )
+    tarjetas = []
+    for nombre in nombres_componentes:
+        tarjeta = tk.Frame(componentes, bg=panel)
+        tk.Label(tarjeta, text=nombre, bg=panel, fg="#cbd5e1").pack(pady=(4, 0))
+        etiqueta = tk.Label(tarjeta, text="EN ESPERA", bg=panel, fg=amarillo)
+        etiqueta.pack(pady=(0, 4))
+        tarjetas.append(tarjeta)
+        indicadores[nombre] = etiqueta
+
+    columnas_componentes = 0
+
+    def adaptar_indicadores(evento):
+        nonlocal columnas_componentes
+        columnas = 5 if evento.width >= 860 else 3
+        if columnas == columnas_componentes:
+            return
+        columnas_componentes = columnas
+        for i in range(5):
+            componentes.columnconfigure(i, weight=int(i < columnas), uniform="indicadores")
+        for i, tarjeta in enumerate(tarjetas):
+            fila, columna = divmod(i, columnas)
+            tarjeta.grid(row=fila, column=columna, sticky="nsew", padx=2, pady=2)
+
+    componentes.bind("<Configure>", adaptar_indicadores)
+
+
+    def indicador(nombre, texto, color):
+        indicadores[nombre].config(text=texto, fg=color)
+
+    resumen = tk.Frame(cabecera, bg=fondo)
+    resumen.pack(fill="x")
+    estado = tk.Label(resumen, text="DETENIDO", font=("Arial", 12, "bold"), bg=fondo, fg=rojo)
+    objetivo = tk.Label(resumen, text="Objetivo: Ninguno", bg=fondo, fg="white")
+    fps = tk.Label(resumen, text="FPS: —", bg=fondo, fg="#38bdf8")
+    estado.grid(row=0, column=0, sticky="w")
+    objetivo.grid(row=0, column=1, sticky="w", padx=12)
+    fps.grid(row=0, column=2, sticky="e")
+    resumen.columnconfigure(2, weight=1)
+    movimiento = tk.Label(
+        resumen, text="Movimiento solicitado: STOP", bg=fondo, fg=amarillo
+    )
+    movimiento.grid(row=1, column=0, columnspan=3, sticky="w")
+
+    contenedor = tk.Frame(ventana, bg=fondo)
+    contenedor.grid(row=1, column=0, sticky="nsew", padx=12, pady=4)
+    contenedor.columnconfigure(0, weight=3, uniform="centro")
+    contenedor.columnconfigure(1, weight=2, uniform="centro")
+    contenedor.rowconfigure(0, weight=1)
+
+    camara_panel = tk.Frame(contenedor, bg="#030712")
+    camara_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+    camara_panel.columnconfigure(0, weight=1)
+    camara_panel.rowconfigure(0, weight=1)
+    pantalla_camara = tk.Canvas(
+        camara_panel, width=1, height=1, bg="#030712", highlightthickness=0
+    )
+    pantalla_camara.grid(row=0, column=0, sticky="nsew")
+    figura = pantalla_camara.create_image(0, 0, anchor="center")
+    estado_camara = tk.Label(camara_panel, text="Cámara en espera", bg="#030712", fg=amarillo)
+    estado_camara.grid(row=1, column=0, pady=3)
+
+    original = None
+    tamano_vista = None
+    ultima_camara_activa = False
+
+    def actualizar_camara():
+        nonlocal ultima_vista, original, tamano_vista, ultima_camara_activa
+        try:
+            fecha = os.path.getmtime(ruta_monitor)
+            activa = proceso is not None and time.time() - fecha <= 1.0
+        except OSError:
+            activa = False
+
+        if not activa:
+            if ultima_camara_activa:
+                pantalla_camara.itemconfigure(figura, image="")
+                pantalla_camara.image = None
+                original = None
+                ultima_vista = 0
+                estado_camara.config(text="Cámara en espera", fg=amarillo)
+            ultima_camara_activa = False
+            return
+
+        ancho_area = pantalla_camara.winfo_width()
+        alto_area = pantalla_camara.winfo_height()
+        if min(ancho_area, alto_area) < 2:
+            return
+        area = ancho_area, alto_area
+        nueva = fecha != ultima_vista
+        if nueva:
+            try:
+                with Image.open(ruta_monitor) as imagen:
+                    original = imagen.convert("RGB")
+            except (OSError, ValueError):
+                return
+        if original is not None and (nueva or area != tamano_vista):
+            escala = min(ancho_area / original.width, alto_area / original.height)
+            tamano = max(1, int(original.width * escala)), max(1, int(original.height * escala))
+            foto = ImageTk.PhotoImage(original.resize(tamano, Image.BILINEAR))
+            pantalla_camara.coords(figura, ancho_area / 2, alto_area / 2)
+            pantalla_camara.itemconfigure(figura, image=foto)
+            pantalla_camara.image = foto
+            ultima_vista = fecha
+            tamano_vista = area
+        if not ultima_camara_activa:
+            estado_camara.config(text="Cámara activa", fg=verde)
+            ultima_camara_activa = True
+
+    actividad = tk.Frame(contenedor, bg=panel)
+    actividad.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+    tk.Label(actividad, text="Actividad", bg=panel, fg="white").pack(anchor="w", padx=6, pady=3)
+    barra = tk.Scrollbar(actividad)
+    barra.pack(side="right", fill="y")
+    historial = tk.Text(
+        actividad, width=1, height=1, bg="#030712", fg="white",
+        font=("Courier", 10), state="disabled", wrap="word", yscrollcommand=barra.set
+    )
+    historial.pack(expand=True, fill="both")
+    barra.config(command=historial.yview)
+
+    botones = tk.Frame(ventana, bg=fondo)
+    botones.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 9))
+    for columna in range(2):
+        botones.columnconfigure(columna, weight=1, uniform="botones")
+
+    def mostrar(texto):
+
+        al_final = historial.yview()[1] >= 0.999
+        historial.config(state="normal")
+        historial.insert(tk.END, texto + "\n")
+
+        if int(historial.index("end-1c").split(".")[0]) > 1500:
+            historial.delete("1.0", "500.0")
+
+        if al_final:
+            historial.see(tk.END)
+        historial.config(state="disabled")
+
+    # =====================================
+    # LEER PROGRAMA PRINCIPAL
+    # =====================================
+
+    def leer_programa(proc):
+
+        try:
+
+            for linea in proc.stdout:
+
+                mensajes.put(
+                    (proc, linea.strip())
+                )
+
+        finally:
+
+            proc.wait()
+
+            mensajes.put((proc, None))
+
+    # =====================================
+    # INICIAR YORK
+    # =====================================
+
+    def iniciar_york(modo="simulacion"):
+
+        nonlocal proceso, deteniendo
+
+        if proceso is not None:
+            return
+
+        servicio = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "york.service"]
+        )
+
+        if servicio.returncode == 0:
+
+            messagebox.showwarning(
+                "YORK",
+                "El servicio YORK esta activo. "
+                "Detenlo antes de iniciar la aplicacion."
+            )
+
+            return
+
+        existentes = subprocess.run(
+            [
+                "pgrep",
+                "-f",
+                "[p]ython.*(york_continuo|york_autonomo|"
+                "reconocimiento_facial|prueba_voz)[.]py"
+            ],
+            stdout=subprocess.PIPE
+        )
+
+        if existentes.returncode != 1:
+
+            messagebox.showwarning(
+                "YORK",
+                "Comprueba que no haya otro programa YORK activo."
+            )
+
+            return
+
+        for nombre in indicadores:
+
+            indicador(nombre, "INICIANDO", amarillo)
+
+        estado.config(
+            text="INICIANDO YORK",
+            fg=amarillo
+        )
+
+        deteniendo = False
+
+        argumentos = [
+            sys.executable,
+            "-u",
+            os.path.join(ruta, "york_continuo.py")
+        ]
+
+        if modo != "simulacion":
+
+            permiso = messagebox.askyesno(
+                "Prueba de motores",
+                "Confirma que las cuatro ruedas estan levantadas "
+                "y el corte de alimentacion esta accesible."
+            )
+
+            if not permiso:
+                return
+
+            if modo == "voz":
+                argumentos.append("--prueba-motores")
+
+            elif modo == "seguimiento":
+                argumentos.append("--prueba-seguimiento")
+
+            elif modo == "autonomo":
+                argumentos.append("--autonomo")
+
+        try:
+
+            proceso = subprocess.Popen(
+                argumentos,
+                cwd=ruta,
+                env=dict(
+                    os.environ,
+                    YORK_MONITOR=ruta_monitor
+                ),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                universal_newlines=True,
+                start_new_session=True
+            )
+
+        except OSError as error:
+
+            mostrar("ERROR: " + str(error))
+
+            estado.config(
+                text="ERROR DE INICIO",
+                fg=rojo
+            )
+
+            return
+
+        if modo != "simulacion":
+            proceso.stdin.write("SI" + chr(10))
+            proceso.stdin.flush()
+
+        boton_voz.config(state="disabled")
+        boton_seguimiento.config(state="disabled")
+
+        boton_iniciar.config(state="disabled")
+        boton_detener.config(state="normal")
+        boton_registro.config(state="normal")
+        boton_recargar.config(state="normal")
+
+        hilo = threading.Thread(
+            target=leer_programa,
+            args=(proceso,),
+            daemon=True
+        )
+
+        hilo.start()
+
+        mostrar("Iniciando sistema integrado...")
+
+    # =====================================
+    # DETENER YORK
+    # =====================================
+
+    def detener_york():
+
+        nonlocal deteniendo, inicio_parada
+
+        if proceso is None or deteniendo:
+            return
+
+        deteniendo = True
+        inicio_parada = time.monotonic()
+
+        estado.config(
+            text="DETENIENDO YORK",
+            fg=amarillo
+        )
+
+        boton_detener.config(state="disabled")
+
+        try:
+
+            os.killpg(
+                proceso.pid,
+                signal.SIGINT
+            )
+
+        except ProcessLookupError:
+
+            pass
+
+        mostrar("Cierre solicitado")
+
+    # =====================================
+    # INTERPRETAR MENSAJES
+    # =====================================
+
+    def orden_registro(comando):
+        if proceso is None or deteniendo:
+            return
+        try:
+            proceso.stdin.write(comando + chr(10))
+            proceso.stdin.flush()
+            boton_registro.config(state="disabled")
+            boton_recargar.config(state="disabled")
+        except (OSError, ValueError):
+            mostrar("No se pudo comunicar con YORK")
+
+    def procesar(texto):
+
+        if texto.startswith("[YORK] [CAMARA] [VISION] FPS "):
+            fps.config(text="FPS: " + texto.split("FPS ", 1)[1].split(" ", 1)[0])
+        if (
+            texto.startswith("[YORK] SEGUIMIENTO CANCELADO:")
+            or texto.startswith("[YORK] [CAMARA] [VISION] STOP")
+        ):
+            fps.config(text="FPS: —")
+        mostrar(texto)
+        if texto == "[YORK] REGISTRO DISPONIBLE":
+            try:
+                abrir_registro(ventana, al_cerrar=lambda: orden_registro("RECARGAR_USUARIOS"))
+            except Exception as error:
+                mostrar("ERROR REGISTRO: " + str(error))
+                orden_registro("RECARGAR_USUARIOS")
+        elif texto.startswith(("[YORK] REGISTRO RECHAZADO", "[YORK] USUARIOS RECARGADOS",
+                               "[YORK] ERROR RECARGA USUARIOS")):
+            boton_registro.config(state="normal")
+            boton_recargar.config(state="normal")
+
+        if "ESP32 CONECTADA" in texto:
+
+            indicador(
+                "ESP32 CFV2", "CONECTADA", verde
+            )
+
+        elif texto.startswith("[YORK] LIDAR SEGURIDAD: "):
+            estado_lidar = texto.split(": ", 1)[1]
+            indicador(
+                "LiDAR de seguridad", estado_lidar,
+                verde if estado_lidar == "DESPEJADO" else amarillo
+            )
+
+        elif texto.startswith("[YORK] HECTOR: "):
+            estado_slam = texto.split(": ", 1)[1]
+            indicador(
+                "Hector y orientación", estado_slam.split(" - ", 1)[0],
+                verde if estado_slam == "ORIENTACION DISPONIBLE" else amarillo
+            )
+
+        elif "INTELIGENCIA ARTIFICIAL LISTA" in texto:
+
+            indicador(
+                "Inteligencia artificial",
+                "PREPARADA",
+                verde
+            )
+
+        elif texto == "[YORK] YORK LISTO":
+
+            indicador(
+                "Reconocimiento de voz",
+                "ESCUCHANDO",
+                verde
+            )
+
+            estado.config(
+                text="ESPERANDO INSTRUCCIONES",
+                fg=verde
+            )
+
+        elif texto.startswith("[YORK] BUSCANDO: "):
+
+            objetivo.config(text="Objetivo: " + texto.split(": ", 1)[1])
+
+            estado.config(
+                text="BUSCANDO PERSONA",
+                fg=amarillo
+            )
+
+        elif texto.startswith("[YORK] PERSONA IDENTIFICADA: "):
+
+            objetivo.config(text="Objetivo: " + texto.split(": ", 1)[1])
+            estado.config(
+                text="PERSONA IDENTIFICADA",
+                fg=verde
+            )
+
+        elif texto == "[YORK] PERSONA PERDIDA DE VISTA":
+
+            estado.config(
+                text="PERSONA PERDIDA",
+                fg=amarillo
+            )
+
+        elif texto.startswith(("[SUPERVISOR]", "[SUPERVISOR FISICO]")):
+
+            orden = texto.split("]", 1)[1].strip()
+
+            movimiento.config(
+                text="Movimiento solicitado: " + orden,
+                fg=verde if "AUTORIZADO" in orden else amarillo
+            )
+
+        elif "PRUEBA CANCELADA" in texto:
+
+            objetivo.config(text="Objetivo: Ninguno")
+
+            estado.config(
+                text="SEGUIMIENTO CANCELADO",
+                fg=amarillo
+            )
+
+        elif "SEGUIMIENTO CANCELADO" in texto:
+
+            objetivo.config(text="Objetivo: Ninguno")
+
+            estado.config(
+                text="ESPERANDO INSTRUCCIONES",
+                fg=verde
+            )
+
+            movimiento.config(
+                text="Movimiento solicitado: STOP"
+            )
+
+        elif "PROCESO DE VISION FINALIZADO" in texto:
+
+            indicador(
+                "Inteligencia artificial",
+                "DESCONECTADA",
+                rojo
+            )
+
+        elif "RECONOCIMIENTO DE VOZ DESCONECTADO" in texto:
+
+            indicador(
+                "Reconocimiento de voz",
+                "DESCONECTADO",
+                rojo
+            )
+
+    # =====================================
+    # CERRAR VENTANA
+    # =====================================
+
+    protocolo_anterior = ventana_principal.protocol(
+        "WM_DELETE_WINDOW"
+    )
+
+    def destruir_ventana():
+
+        if protocolo_anterior:
+
+            ventana_principal.protocol(
+                "WM_DELETE_WINDOW",
+                protocolo_anterior
+            )
+
+        else:
+
+            ventana_principal.protocol(
+                "WM_DELETE_WINDOW",
+                ventana_principal.destroy
+            )
+
+        carpeta_monitor.cleanup()
+
+        ventana_principal.ventana_autonoma = None
+
+        ventana.grab_release()
+        ventana.destroy()
+
+    def cerrar():
+
+        nonlocal cerrar_pendiente
+
+        cerrar_pendiente = True
+
+        if proceso is not None:
+
+            detener_york()
+
+        else:
+
+            destruir_ventana()
+
+    # =====================================
+    # ACTUALIZACION DE INTERFAZ
+    # =====================================
+
+    def actualizar():
+
+        nonlocal proceso, deteniendo
+
+        for _ in range(100):
+
+            try:
+
+                origen, texto = mensajes.get_nowait()
+
+            except queue.Empty:
+
+                break
+
+            if origen is not proceso:
+                continue
+
+            if texto is None:
+
+                mostrar(
+                    "Proceso finalizado. Codigo: "
+                    + str(origen.returncode)
+                )
+
+                proceso = None
+                deteniendo = False
+
+                estado.config(
+                    text="DETENIDO",
+                    fg=rojo
+                )
+
+                objetivo.config(text="Objetivo: Ninguno")
+
+                movimiento.config(
+                    text="Movimiento solicitado: STOP"
+                )
+
+                for nombre in indicadores:
+
+                    indicador(nombre, "EN ESPERA", amarillo)
+
+                boton_iniciar.config(state="normal")
+                boton_voz.config(state="normal")
+                boton_seguimiento.config(state="normal")
+                boton_detener.config(state="disabled")
+                fps.config(text="FPS: —")
+                boton_registro.config(state="disabled")
+                boton_recargar.config(state="disabled")
+
+                if cerrar_pendiente:
+
+                    destruir_ventana()
+                    return
+
+            else:
+
+                procesar(texto)
+
+        if deteniendo and proceso is not None:
+
+            if time.monotonic() - inicio_parada > 15:
+
+                estado.config(
+                    text="CIERRE NO CONFIRMADO",
+                    fg=rojo
+                )
+
+        actualizar_camara()
+
+        ventana.after(100, actualizar)
+
+    # =====================================
+    # CONTROLES
+    # =====================================
+
+    boton_iniciar = tk.Button(
+        botones,
+        text="INICIAR SIMULACION"
+        if diagnostico else
+        "INICIAR YORK",
+        font=("Arial", 13, "bold"),
+        bg="#166534",
+        fg="white",
+        command=lambda: iniciar_york(
+            "simulacion" if diagnostico else "autonomo"
+        )
+    )
+
+    boton_iniciar.grid(row=0, column=0, sticky="ew", padx=3, pady=2)
+
+    boton_voz = tk.Button(
+        botones,
+        text="PRUEBA FISICA - CONTROL POR VOZ",
+        bg="#1d4ed8",
+        fg="white",
+        font=("Arial", 12, "bold"),
+        command=lambda: iniciar_york("voz")
+    )
+
+    if diagnostico:
+        boton_voz.grid(row=2, column=0, sticky="ew", padx=3, pady=2)
+
+    boton_seguimiento = tk.Button(
+        botones,
+        text="PRUEBA FISICA - SEGUIMIENTO",
+        bg="#92400e",
+        fg="white",
+        font=("Arial", 12, "bold"),
+        command=lambda: iniciar_york("seguimiento")
+    )
+
+    if diagnostico:
+        boton_seguimiento.grid(row=2, column=1, sticky="ew", padx=3, pady=2)
+
+
+    boton_detener = tk.Button(
+        botones,
+        text="DETENER YORK",
+        font=("Arial", 13, "bold"),
+        bg="#991b1b",
+        fg="white",
+        state="disabled",
+        command=detener_york
+    )
+
+    boton_detener.grid(row=0, column=1, sticky="ew", padx=3, pady=2)
+    boton_registro = tk.Button(
+        botones, text="GESTIONAR USUARIOS", state="disabled",
+        command=lambda: orden_registro("ABRIR_REGISTRO")
+    )
+    boton_registro.grid(row=1, column=0, sticky="ew", padx=3, pady=2)
+    boton_recargar = tk.Button(
+        botones, text="RECARGAR USUARIOS", state="disabled",
+        command=lambda: orden_registro("RECARGAR_USUARIOS")
+    )
+    boton_recargar.grid(row=1, column=1, sticky="ew", padx=3, pady=2)
+
+    tk.Button(
+        botones,
+        text="VOLVER AL MENU",
+        bg="#334155",
+        fg="white",
+        command=cerrar
+    ).grid(row=3 if diagnostico else 2, column=0, columnspan=2, sticky="ew", padx=3, pady=2)
+
+    ventana.protocol("WM_DELETE_WINDOW", cerrar)
+
+    ventana_principal.protocol(
+        "WM_DELETE_WINDOW",
+        cerrar
+    )
+
+    mostrar("YORK CONTROL CENTER V4.0")
+    mostrar("Esperando inicio del sistema")
+
+    actualizar()

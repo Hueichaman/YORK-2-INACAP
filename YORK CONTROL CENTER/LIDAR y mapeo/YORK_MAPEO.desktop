@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YORK MAPEO
+Comment=Iniciar LiDAR, SLAM y RViz
+Exec=/home/robot-york/york_mapeo.sh
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;

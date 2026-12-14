@@ -1,0 +1,246 @@
+# -*- coding: utf-8 -*-
+
+import os
+import math
+import time
+import signal
+import threading
+import subprocess
+
+
+class ControladorLidar:
+
+    def __init__(self):
+        self.al_bloquear = None
+
+        self.ruta = os.path.dirname(
+            os.path.abspath(__file__)
+        )
+
+        self.ros = None
+        self.monitor = None
+
+        self.bloqueo = threading.RLock()
+        self.sectores = (None, None, None)
+
+        self.estado = "DESCONECTADO"
+        self.distancia = None
+        self.ultima = None
+
+    # =====================================
+    # INICIAR ROS Y LIDAR
+    # =====================================
+
+    def iniciar(self, con_hector=True):
+
+        if (
+            self.ros is not None and self.ros.poll() is None
+            and self.monitor is not None and self.monitor.poll() is None
+        ):
+            return True
+
+        self.detener()
+        self.estado = "INICIANDO"
+        lanzamiento = (
+            "./york_integrado.launch" if con_hector else "ldlidar_stl_ros ld06.launch"
+        )
+
+        entorno = (
+            'source /opt/ros/melodic/setup.bash && '
+            'source ~/ldlidar_ros_ws/devel/setup.bash && '
+        )
+
+        try:
+
+            with open(
+                os.path.join(self.ruta, "lidar_ros.log"),
+                "w"
+            ) as registro:
+
+                self.ros = subprocess.Popen(
+                    [
+                        "bash",
+                        "-c",
+                        entorno +
+                        "exec roslaunch " + lanzamiento
+                    ],
+                    cwd=self.ruta,
+                    stdout=registro,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True
+                )
+
+            self.monitor = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    entorno +
+                    "exec /usr/bin/python -u puente_lidar.py"
+                ],
+                cwd=self.ruta,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                universal_newlines=True,
+                start_new_session=True
+            )
+
+            hilo = threading.Thread(
+                target=self.leer,
+                args=(self.monitor,),
+                daemon=True
+            )
+
+            hilo.start()
+            return True
+
+        except Exception:
+
+            self.detener()
+            self.estado = "ERROR"
+            return False
+
+    # =====================================
+    # RECIBIR INFORMACION
+    # =====================================
+
+    def leer(self, proceso):
+
+        for linea in proceso.stdout:
+
+            linea = linea.strip()
+
+            if linea.startswith("LIDAR|"):
+
+                datos = linea.split("|")
+
+                if len(datos) not in (3, 6, 8):
+                    continue
+
+                estado = datos[1]
+
+                try:
+                    distancia = float(datos[2])
+                except ValueError:
+                    distancia = None
+
+                sectores = (None, None, None)
+
+                if len(datos) == 8:
+                    try:
+                        sectores = (
+                            float(datos[6]),
+                            float(datos[7]),
+                            float(datos[4])
+                        )
+                    except ValueError:
+                        pass
+
+                nuevo_bloqueo = False
+                with self.bloqueo:
+                    if proceso is self.monitor:
+                        nuevo_bloqueo = estado == "BLOQUEADO" and self.estado != estado
+                        self.estado = estado
+                        self.distancia = distancia
+                        self.ultima = time.monotonic()
+                        self.sectores = sectores
+                if nuevo_bloqueo and self.al_bloquear is not None:
+                    angulo, edad_scan, edad_recepcion = datos[3:6] if len(datos) >= 6 else ("None",) * 3
+                    self.al_bloquear(distancia, angulo, edad_scan, edad_recepcion)
+
+    # =====================================
+    # CONSULTAR SEGURIDAD
+    # =====================================
+
+    def consultar(self):
+        with self.bloqueo:
+            if self.monitor is None:
+                return self.estado, None
+
+            if (
+                self.monitor.poll() is not None
+                or self.ros is None
+                or self.ros.poll() is not None
+            ):
+                return "DESCONECTADO", None
+
+            if self.ultima is not None and time.monotonic() - self.ultima > 0.25:
+                return "DESCONECTADO", None
+
+            return self.estado, self.distancia
+
+    # =====================================
+    # CERRAR PROCESOS
+    # =====================================
+
+    def retroceso_seguro(self):
+        with self.bloqueo:
+
+            estado, minima = self.consultar()
+
+            if estado != "DESPEJADO" or minima is None:
+                return False
+
+            frente, atras, edad = self.sectores
+
+            if any(
+                v is None or not math.isfinite(v)
+                for v in (minima, frente, atras, edad)
+            ):
+                return False
+
+            if self.ultima is None:
+                return False
+
+            edad += time.monotonic() - self.ultima
+
+            return (
+                0 <= edad <= 0.25
+                and minima > 0.39
+                and 0.39 < frente <= 0.60
+                and atras > 0.65
+            )
+
+    def cerrar_proceso(self, proceso):
+
+        if proceso is None:
+            return
+
+        try:
+
+            os.killpg(proceso.pid, signal.SIGINT)
+
+            proceso.wait(timeout=2)
+
+        except subprocess.TimeoutExpired:
+
+            try:
+
+                os.killpg(
+                    proceso.pid,
+                    signal.SIGKILL
+                )
+
+            except ProcessLookupError:
+
+                pass
+
+            proceso.wait()
+
+        except ProcessLookupError:
+
+            pass
+
+    def detener(self):
+
+        with self.bloqueo:
+            monitor, ros = self.monitor, self.ros
+            self.monitor = None
+            self.ros = None
+            self.estado = "DESCONECTADO"
+            self.distancia = None
+            self.ultima = None
+
+        try:
+            self.cerrar_proceso(monitor)
+        finally:
+            self.cerrar_proceso(ros)

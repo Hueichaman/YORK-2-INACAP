@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+
+<launch>
+
+    <include file="$(find ldlidar_stl_ros)/launch/ld06.launch"/>
+
+    <include file="$(find ldlidar_stl_ros)/launch/york_slam.launch"/>
+
+</launch>

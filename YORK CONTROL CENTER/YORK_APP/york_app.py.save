@@ -1,0 +1,98 @@
+# -*- coding: utf-8 -*-
+
+import tkinter as tk
+from tkinter import messagebox
+from registro_personas import abrir_registro
+
+# Ventana principal
+ventana = tk.Tk()
+ventana.title("YORK Control Center")
+ventana.geometry("800x600")
+ventana.minsize(600, 450)
+ventana.configure(bg="#111827")
+
+# Funciones pendientes
+def abrir_modulo(nombre):
+    messagebox.showinfo(nombre, "Módulo en desarrollo")
+
+# Titulo principal
+tk.Label(
+    ventana,
+    text="YORK CONTROL CENTER",
+    font=("Arial", 24, "bold"),
+    bg="#111827",
+    fg="white"
+).pack(pady=(20, 5))
+
+tk.Label(
+    ventana,
+    text="Sistema robótico autónomo - V1.0",
+    font=("Arial", 12),
+    bg="#111827",
+    fg="#94a3b8"
+).pack(pady=5)
+
+# Contenedor de botones
+panel = tk.Frame(ventana, bg="#111827")
+panel.pack(expand=True, fill="both", padx=25, pady=15)
+
+# Crear botones
+def crear_boton(nombre, fila, columna):
+    tk.Button(
+        panel,
+        text=nombre,
+        font=("Arial", 12, "bold"),
+        bg="#1e293b",
+        fg="white",
+        activebackground="#2563eb",
+        activeforeground="white",
+        relief="flat",
+        command=lambda: abrir_modulo(nombre)
+    ).grid(
+        row=fila,
+        column=columna,
+        sticky="nsew",
+        padx=6,
+        pady=6
+    )
+
+# Modulos principales
+crear_boton("Registrar personas", 0, 0)
+crear_boton("Reconocimiento facial", 0, 1)
+
+crear_boton("Seguimiento de personas", 1, 0)
+crear_boton("Control por voz", 1, 1)
+
+crear_boton("LiDAR y mapeo", 2, 0)
+crear_boton("Control manual", 2, 1)
+
+crear_boton("Configuración", 3, 0)
+crear_boton("Diagnóstico", 3, 1)
+
+# Distribucion de botones
+for fila in range(4):
+    panel.rowconfigure(fila, weight=1)
+
+for columna in range(2):
+    panel.columnconfigure(columna, weight=1)
+
+# Boton salir
+tk.Button(
+    ventana,
+    text="CERRAR APLICACIÓN",
+    font=("Arial", 12, "bold"),
+    bg="#334155",
+    fg="white",
+    relief="flat",
+    command=ventana.destroy
+).pack(fill="x", padx=30, pady=10, ipady=8)
+
+# Estado del programa
+tk.Label(
+    ventana,
+    text="Modo local | Sin Internet | V1.0",
+    bg="#111827",
+    fg="#22c55e"
+).pack(pady=10)
+
+ventana.mainloop()

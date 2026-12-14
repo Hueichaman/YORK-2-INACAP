@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=YORK CAMARA
+Comment=Camara normal y deteccion con IA
+Exec=/bin/bash /home/robot-york/york_camara.sh
+Icon=camera-web
+Terminal=true
+Categories=Utility;

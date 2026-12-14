@@ -1,0 +1,18 @@
+#!/bin/bash
+
+cd "$(dirname "$0")" || exit 1
+
+export YORK_CONTINUIDAD_FISICA=1
+export YORK_AJUSTE_MOVIMIENTO=1
+export YORK_PERFIL_FISICO_PRUEBA=1
+export YORK_CLUSTERING=0.50
+export YORK_PEOPLENET=0
+export YORK_SSD_UMBRAL=0.75
+export YORK_CORPORAL_PRUEBA=0
+export YORK_LBPH_50=1
+export YORK_VOZ_OPTIMIZADA=1
+export YORK_SEGUIMIENTO_CONTINUO=0
+export YORK_MAPA_AUTONOMO=0
+export DISPLAY=:0
+
+exec python3 -u york_app.py
